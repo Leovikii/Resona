@@ -7,7 +7,7 @@
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="https://github.com/Leovikii/Resona/releases">Download</a> ·
-  <a href="docs/README.md">Documentation</a>
+  <a href="docs/GUIDE.md">Documentation</a>
 </p>
 
 ## Highlights
@@ -35,7 +35,7 @@ sudo pacman -U ./resona-0.3.0rc1-1-x86_64.pkg.tar.zst
 
 The package registers MP3/WAV/FLAC opening. Future in-app updates download and verify the package, show the transaction, and request Polkit authorization for Pacman. The application restarts automatically after a successful installation. Remove with `sudo pacman -R resona`; user data and audio remain. Preview and stable releases share the `resona` package name. If an old test package is installed, remove it before installing this package; no automatic package-name migration is provided.
 
-Pacman keeps your system signature policy; `.tauri.sig` is a Tauri signature, not OpenPGP. A graphical Polkit agent is required. Linux uses system FFmpeg for compression. KDE Plasma is the tested desktop; other distributions, X11 and ARM are outside the current scope. See the [Linux guide](docs/LINUX.md).
+Pacman keeps your system signature policy; `.tauri.sig` is a Tauri signature, not OpenPGP. A graphical Polkit agent is required. Linux uses system FFmpeg for compression. KDE Plasma is the tested desktop; other distributions, X11 and ARM are outside the current scope. See the [Linux guide](docs/GUIDE.md#arch-linux--kde-wayland).
 
 ## Development
 
@@ -44,6 +44,6 @@ npm ci
 npm run tauri dev
 ```
 
-For Arch Linux dependencies and build commands, see the [Linux guide](docs/LINUX.md).
+For Arch Linux dependencies and build commands, see the [Linux guide](docs/GUIDE.md#arch-linux--kde-wayland).
 
-See [the development guide](docs/DEVELOPMENT.md). Resona is licensed under [GPL-3.0-only](LICENSE).
+See [the development guide](docs/GUIDE.md). Resona is licensed under [GPL-3.0-only](LICENSE).
