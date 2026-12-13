@@ -11,7 +11,7 @@
 - **当前版本**：`0.3.1` 开发中；已发布基线为 `0.3.0`（[Release v0.3.0](https://github.com/Leovikii/Resona/releases/tag/v0.3.0)，SHA `7a47d35`，说明见 [releases/0.3.0.md](releases/0.3.0.md)）。
 - **开发进度**：0.3.1 五个阶段均已实现，处于验收阶段（[发布说明草稿](releases/0.3.1.md)）。启动仅使用 Local 数据目录，支持新建数据库与 schema v7，旧库不再自动迁移。非 v1 窗口几何回退默认尺寸。
 - **图标**：应用和音频文件图标导出时在临时目录等比放大，保留原始 SVG 比例。运行 `node scripts/generate-windows-shell-icons.mjs --check` 校验。Windows 单文件 EXE 缺少配套资源时从嵌入内容恢复默认封面和任务栏图标至应用缓存。
-- **验证基线**：Windows 前端 84 通过、4 项 Linux 专属跳过，Rust 常规测试 159 通过，11 项设备与 FFmpeg 集成测试、双屏歌词、三窗口 Release、格式、严格 Clippy 与工作流检查通过。隔离 Release 空闲 30 秒未产生新 React 提交。双平台 CI 见 [PR #28](https://github.com/Leovikii/Resona/pull/28/checks)，人工听感与桌面外壳验收见当前台账。
+- **验证基线**：Windows 前端 84 通过、4 项 Linux 专属跳过，Rust 常规测试 159 通过，11 项设备与 FFmpeg 集成测试、双屏歌词、三窗口 Release、格式、严格 Clippy 与工作流检查通过。隔离 Release 空闲 30 秒未产生新 React 提交。[d41b871 双平台 CI](https://github.com/Leovikii/Resona/actions/runs/49096029646) 已通过，最新检查见 [PR #28](https://github.com/Leovikii/Resona/pull/28/checks)，人工听感与桌面外壳验收见当前台账。
 - **开放已知问题**：
   - **多显示器与 DPI**：窗口几何按工作区归一化，仍需实机覆盖 100/125/150/200% 缩放、负坐标显示器、拔插副屏与最大化重启。
   - **Windows 文件选择对话框**：历史偶发阻塞、无稳定复现；保持单实例、正确 parent 与后台隔离。
