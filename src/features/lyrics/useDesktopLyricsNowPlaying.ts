@@ -10,6 +10,7 @@ import {
 } from "../../shared/model/lyrics";
 import {
   emptySnapshot,
+  mergePlaybackSnapshot,
   previewSnapshot,
   type PlaybackFailure,
   type PlaybackSnapshot,
@@ -47,7 +48,7 @@ export function useDesktopLyricsNowPlaying() {
 
   const acceptPlayback = useCallback((next: PlaybackSnapshot) => {
     refreshRequestRef.current += 1;
-    setPlayback(next);
+    setPlayback((current) => mergePlaybackSnapshot(current, next));
     setLyrics((current) => current.audioPath === next.path ? current : {
       ...emptyLyricsSnapshot,
       revision: current.revision,

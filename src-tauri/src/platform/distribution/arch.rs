@@ -73,7 +73,7 @@ fn query_command(command: &mut Command) -> Result<String> {
         .take(16 * 1024)
         .read_to_end(&mut diagnostic_bytes)
         .map_err(|e| error("update_package_query", e))?;
-    if !status.success() || !diagnostic_bytes.is_empty() {
+    if !status.success() {
         return Err(error(
             "update_package_query",
             String::from_utf8_lossy(&diagnostic_bytes),
@@ -81,14 +81,14 @@ fn query_command(command: &mut Command) -> Result<String> {
     }
     log.seek(SeekFrom::Start(0))
         .map_err(|e| error("update_package_query", e))?;
-    let mut text = String::new();
+    let mut text = Vec::new();
     log.take(256 * 1024)
-        .read_to_string(&mut text)
+        .read_to_end(&mut text)
         .map_err(|e| error("update_package_query", e))?;
     if text.len() >= 256 * 1024 {
         return Err(error("update_package_query", "Pacman response too large"));
     }
-    Ok(text.trim().to_owned())
+    Ok(String::from_utf8_lossy(&text).trim().to_owned())
 }
 fn package_version(version: &str) -> String {
     format!(
@@ -287,13 +287,16 @@ impl PreparedUpdate {
         if !status.success() {
             log.seek(SeekFrom::Start(0))
                 .map_err(|e| error("update_package_install", e))?;
-            let mut diagnostic = String::new();
+            let mut diagnostic = Vec::new();
             log.take(16 * 1024)
-                .read_to_string(&mut diagnostic)
+                .read_to_end(&mut diagnostic)
                 .map_err(|e| error("update_package_install", e))?;
             return Err(error(
                 "update_package_install",
-                format!("Pacman failed: {}", diagnostic.trim()),
+                format!(
+                    "Pacman failed: {}",
+                    String::from_utf8_lossy(&diagnostic).trim()
+                ),
             ));
         }
         if query(&["-Q", "--", &self.package])? != format!("{} {}", self.package, self.version)
@@ -310,6 +313,14 @@ impl PreparedUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warnings_do_not_invalidate_successful_queries() {
+        let result =
+            query_command(Command::new("/bin/sh").args(["-c", "echo warning >&2; echo package"]))
+                .unwrap();
+        assert_eq!(result, "package");
+    }
 
     #[test]
     fn noisy_queries_return_bounded_diagnostics_without_blocking_exit() {

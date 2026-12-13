@@ -168,7 +168,21 @@ pub struct MetadataService {
 
 impl MetadataService {
     pub fn load(&self, path: &Path) -> CachedTrackMetadata {
-        let revision = file_revision(path, true);
+        let external = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|entry| entry.revision.path == path)
+            .and_then(|entry| {
+                entry
+                    .revision
+                    .fallback_artwork
+                    .as_ref()
+                    .map(|(path, _, _)| path.clone())
+            });
+        let mut revision = file_revision(path);
+        revision.fallback_artwork = external.as_deref().and_then(artwork_revision);
         let mut cache = self
             .cache
             .lock()
@@ -181,7 +195,8 @@ impl MetadataService {
         }
         drop(cache);
 
-        let metadata = read_uncached_track_metadata(self, path, true);
+        revision.fallback_artwork = None;
+        let metadata = read_uncached_track_metadata(self, path, Some(&mut revision));
         let mut cache = self
             .cache
             .lock()
@@ -198,7 +213,7 @@ impl MetadataService {
     }
 
     pub fn load_info(&self, path: &Path) -> TrackDetails {
-        read_uncached_track_metadata(self, path, false).details
+        read_uncached_track_metadata(self, path, None).details
     }
 
     pub fn load_summaries(&self, paths: &[PathBuf]) -> Vec<TrackSummary> {
@@ -206,7 +221,7 @@ impl MetadataService {
     }
 
     fn load_summary(&self, path: &Path) -> TrackSummary {
-        let revision = file_revision(path, false);
+        let revision = file_revision(path);
         let mut cache = self
             .summary_cache
             .lock()
@@ -295,8 +310,9 @@ pub fn read_artwork_file(path: &Path) -> Result<Arc<Artwork>, String> {
 fn read_uncached_track_metadata(
     service: &MetadataService,
     path: &Path,
-    include_artwork: bool,
+    revision: Option<&mut FileRevision>,
 ) -> CachedTrackMetadata {
+    let include_artwork = revision.is_some();
     let tagged_file = match Probe::open(path).and_then(|probe| {
         probe
             .options(ParseOptions::new().read_cover_art(include_artwork))
@@ -343,6 +359,9 @@ fn read_uncached_track_metadata(
         });
     let artwork = if include_artwork && embedded_artwork.is_none() {
         fallback_artwork_candidate(path).and_then(|candidate| {
+            if let Some(revision) = revision {
+                revision.fallback_artwork = artwork_revision(&candidate.path);
+            }
             match std::fs::read(&candidate.path) {
                 Ok(bytes) => match service.load_artwork("application/octet-stream", &bytes) {
                     Ok(artwork) => Some(artwork),
@@ -473,20 +492,18 @@ fn fingerprint(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn file_revision(path: &Path, include_artwork: bool) -> FileRevision {
+fn artwork_revision(path: &Path) -> Option<(PathBuf, u64, Option<SystemTime>)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((path.to_owned(), metadata.len(), metadata.modified().ok()))
+}
+
+fn file_revision(path: &Path) -> FileRevision {
     let metadata = std::fs::metadata(path).ok();
-    let fallback_artwork = include_artwork
-        .then(|| fallback_artwork_candidate(path))
-        .flatten()
-        .and_then(|candidate| {
-            let metadata = std::fs::metadata(&candidate.path).ok()?;
-            Some((candidate.path, metadata.len(), metadata.modified().ok()))
-        });
     FileRevision {
         path: path.to_path_buf(),
         size: metadata.as_ref().map(std::fs::Metadata::len),
         modified: metadata.and_then(|value| value.modified().ok()),
-        fallback_artwork,
+        fallback_artwork: None,
     }
 }
 
@@ -601,10 +618,6 @@ fn codec_name(path: &Path) -> String {
         .unwrap_or_else(|| "Unknown".to_owned())
 }
 
-pub fn normalized_path(path: String) -> PathBuf {
-    PathBuf::from(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,6 +665,50 @@ mod tests {
             Some("CoVeR.PNG".into())
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_reuses_the_selected_cover_until_its_revision_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let audio = root.path().join("sample.wav");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/audio/wav_44100_16_stereo.wav"),
+            &audio,
+        )
+        .unwrap();
+        let chosen = root.path().join("folder.png");
+        write_png(&chosen, 50, 50, 1);
+        let service = MetadataService::default();
+        let first = service.load(&audio).artwork.unwrap();
+        write_png(&root.path().join("cover.png"), 100, 100, 2);
+        assert!(Arc::ptr_eq(&first, &service.load(&audio).artwork.unwrap()));
+        std::fs::remove_file(chosen).unwrap();
+        assert_ne!(
+            first.fingerprint,
+            service.load(&audio).artwork.unwrap().fingerprint
+        );
+    }
+
+    #[test]
+    fn failed_refresh_drops_previous_external_cover_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let audio = root.path().join("sample.wav");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/audio/wav_44100_16_stereo.wav"),
+            &audio,
+        )
+        .unwrap();
+        write_png(&root.path().join("cover.png"), 50, 50, 1);
+        let service = MetadataService::default();
+        assert!(service.load(&audio).artwork.is_some());
+        std::fs::write(&audio, b"invalid").unwrap();
+        assert!(service.load(&audio).artwork.is_none());
+        assert!(service.cache.lock().unwrap()[0]
+            .revision
+            .fallback_artwork
+            .is_none());
     }
 
     #[test]

@@ -18,12 +18,12 @@ const outputRoot = resolve(projectRoot, "src-tauri", "windows", "nsis");
 const checkOnly = process.argv.includes("--check");
 
 const colors = {
-  ink: [16, 9, 26],
-  violetDark: [44, 13, 73],
-  violet: [111, 0, 217],
-  violetLight: [160, 0, 255],
-  lavender: [226, 198, 255],
-  focus: [255, 64, 129],
+  ink: [24, 24, 37],
+  violetDark: [49, 50, 68],
+  violet: [136, 57, 239],
+  violetLight: [203, 166, 247],
+  lavender: [233, 213, 255],
+  focus: [180, 190, 254],
 };
 
 function renderSvg(source, staging, name) {
@@ -42,22 +42,6 @@ function renderSvg(source, staging, name) {
 
 function canonicalIconSvg() {
   return readFileSync(resolve(projectRoot, "assets", "resona-icon.svg"), "utf8");
-}
-
-function canonicalWordmarkSquareSvg() {
-  const source = readFileSync(
-    resolve(projectRoot, "assets", "resona-resonance-wordmark.svg"),
-    "utf8",
-  );
-  const inner = source
-    .replace(/^<svg[^>]*>\s*/u, "")
-    .replace(/\s*<\/svg>\s*$/u, "");
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 900">
-  <svg x="0" y="360" width="900" height="180" viewBox="130 40 640 180">
-${inner}
-  </svg>
-</svg>
-`;
 }
 
 function decodePng(buffer) {
@@ -274,23 +258,24 @@ function encodeBmp(canvas) {
   return output;
 }
 
-function headerArtwork(icon, wordmark) {
+function headerArtwork(icon) {
   const canvas = createCanvas(150, 57);
   fillGradient(canvas, colors.ink, colors.violetDark, 4);
-  drawImage(canvas, icon, 10, 8, 41, 41);
-  drawImage(canvas, wordmark, 59, 18, 81, 23);
+  for (const radius of [18, 30, 42]) {
+    drawRing(canvas, 122, 28, radius, colors.lavender, 0.14);
+  }
+  drawImage(canvas, icon, 102, 8, 36, 41);
   return encodeBmp(canvas);
 }
 
-function sidebarArtwork(icon, wordmark) {
+function sidebarArtwork(icon) {
   const canvas = createCanvas(164, 314);
   fillGradient(canvas, colors.ink, colors.violetDark, 8);
   for (const radius of [24, 40, 56, 72]) {
     drawRing(canvas, 82, 276, radius, colors.lavender, 0.18);
   }
   drawRing(canvas, 82, 276, 8, colors.focus, 0.72);
-  drawImage(canvas, icon, 34, 34, 96, 96);
-  drawImage(canvas, wordmark, 18, 157, 128, 36);
+  drawImage(canvas, icon, 38, 66, 88, 100);
   return encodeBmp(canvas);
 }
 
@@ -309,11 +294,8 @@ function writeOrCheck(name, contents) {
 const staging = mkdtempSync(join(tmpdir(), "resona-nsis-artwork-"));
 try {
   const icon = cropTransparent(renderSvg(canonicalIconSvg(), staging, "icon"));
-  const wordmark = cropTransparent(
-    renderSvg(canonicalWordmarkSquareSvg(), staging, "wordmark"),
-  );
-  writeOrCheck("header.bmp", headerArtwork(icon, wordmark));
-  writeOrCheck("sidebar.bmp", sidebarArtwork(icon, wordmark));
+  writeOrCheck("header.bmp", headerArtwork(icon));
+  writeOrCheck("sidebar.bmp", sidebarArtwork(icon));
   if (checkOnly) process.stdout.write("NSIS artwork is reproducible.\n");
 } finally {
   rmSync(staging, { recursive: true, force: true });

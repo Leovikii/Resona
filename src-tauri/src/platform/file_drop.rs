@@ -43,30 +43,54 @@ fn position(point: &tauri::PhysicalPosition<f64>, scale: f64) -> Position {
 pub fn install<R: Runtime>(window: &WebviewWindow<R>) {
     let uris: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
     #[cfg(target_os = "linux")]
-    {
+    let native_enter = {
         use gtk::prelude::*;
+        let emitter = window.clone();
         let uris = Arc::clone(&uris);
-        if let Err(error) = window.with_webview(move |native| {
+        let installed = window.with_webview(move |native| {
             // Wry percent-decodes remote URIs into PathBuf, losing #/% boundaries.
             native
                 .inner()
-                .connect_drag_data_received(move |_, _, _, _, data, info, _| {
-                    if info == 2 {
-                        *uris
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(data.uris().iter().map(ToString::to_string).collect());
+                .connect_drag_data_received(move |_, _, x, y, data, info, _| {
+                    if info != 2 {
+                        return;
+                    }
+                    let paths: Vec<_> = data.uris().iter().map(ToString::to_string).collect();
+                    *uris
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(paths.clone());
+                    // Wry registered first. Publish Enter here only after retaining the raw URIs.
+                    let payload = FileDropEvent::Enter {
+                        paths,
+                        position: Position {
+                            x: f64::from(x),
+                            y: f64::from(y),
+                        },
+                    };
+                    if let Err(error) =
+                        emitter.emit_to(emitter.label(), "resona://file-drag-drop", payload)
+                    {
+                        log::error!("Native file drag enter failed: {error}");
                     }
                 });
-        }) {
+        });
+        if let Err(error) = &installed {
             log::error!("Native file-drop URI capture unavailable: {error}");
         }
-    }
+        installed.is_ok()
+    };
     let emitter = window.clone();
     window.on_window_event(move |event| {
         let WindowEvent::DragDrop(event) = event else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        if native_enter && matches!(event, DragDropEvent::Enter { .. }) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let scale = 1.0;
+        #[cfg(not(target_os = "linux"))]
         let scale = emitter.scale_factor().unwrap_or(1.0);
         let payload = {
             let mut captured = uris

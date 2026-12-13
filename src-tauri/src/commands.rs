@@ -30,9 +30,7 @@ use crate::media_import::{
     ActivePlaylistSnapshot, DefaultPlaylistMutationResult, DefaultPlaylistSnapshot,
     MediaImportService, OpenMediaResult, PlaylistPlaybackResult,
 };
-use crate::metadata::{
-    normalized_path, MetadataService, TrackDetails, TrackSummary, MAX_SUMMARY_BATCH_SIZE,
-};
+use crate::metadata::{MetadataService, TrackDetails, TrackSummary, MAX_SUMMARY_BATCH_SIZE};
 use crate::persistence::{
     PersistenceFailure, PersistenceService, PlaylistItemRecord, PlaylistSummary,
 };
@@ -251,9 +249,16 @@ pub async fn show_audio_compression_window(
     dependency: State<'_, ManagedFfmpegDependencyService>,
     service: State<'_, ManagedCompressionService>,
 ) -> Result<(), CompressionFailure> {
-    dependency
-        .require_ready()
-        .map_err(compression_dependency_failure)?;
+    let service = Arc::clone(service.inner());
+    let dependency = Arc::clone(dependency.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        dependency
+            .require_ready()
+            .map_err(compression_dependency_failure)?;
+        Ok::<_, CompressionFailure>(())
+    })
+    .await
+    .map_err(|error| CompressionFailure::new("compression_task_failed", error.to_string()))??;
     compression_window::show(&app)?;
     service.window_opened();
     Ok(())
@@ -270,7 +275,12 @@ pub async fn get_ffmpeg_dependency_state(
 pub async fn install_ffmpeg_dependency(
     dependency: State<'_, ManagedFfmpegDependencyService>,
 ) -> Result<FfmpegDependencySnapshot, FfmpegDependencyFailure> {
-    Arc::clone(dependency.inner()).install()
+    let dependency = Arc::clone(dependency.inner());
+    tauri::async_runtime::spawn_blocking(move || dependency.install())
+        .await
+        .map_err(|error| {
+            FfmpegDependencyFailure::new("dependency_install_failed", error.to_string())
+        })?
 }
 
 #[tauri::command]
@@ -299,7 +309,12 @@ pub async fn remove_audio_compression_inputs(
     paths: Vec<String>,
     service: State<'_, ManagedCompressionService>,
 ) -> Result<CompressionScanSnapshot, CompressionFailure> {
-    Arc::clone(service.inner()).remove_scan_inputs(paths.into_iter().map(PathBuf::from).collect())
+    let service = Arc::clone(service.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        service.remove_scan_inputs(paths.into_iter().map(PathBuf::from).collect())
+    })
+    .await
+    .map_err(|error| CompressionFailure::new("compression_scan_failed", error.to_string()))?
 }
 
 #[tauri::command]
@@ -332,15 +347,21 @@ pub async fn start_audio_compression(
     service: State<'_, ManagedCompressionService>,
     dependency: State<'_, ManagedFfmpegDependencyService>,
 ) -> Result<CompressionSnapshot, CompressionFailure> {
-    dependency
-        .require_ready()
-        .map_err(compression_dependency_failure)?;
-    Arc::clone(service.inner()).start(
-        paths.into_iter().map(PathBuf::from).collect(),
-        preset,
-        delete_source,
-        deletion_confirmed,
-    )
+    let service = Arc::clone(service.inner());
+    let dependency = Arc::clone(dependency.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        dependency
+            .require_ready()
+            .map_err(compression_dependency_failure)?;
+        service.start(
+            paths.into_iter().map(PathBuf::from).collect(),
+            preset,
+            delete_source,
+            deletion_confirmed,
+        )
+    })
+    .await
+    .map_err(|error| CompressionFailure::new("compression_task_failed", error.to_string()))?
 }
 
 fn compression_dependency_failure(failure: FfmpegDependencyFailure) -> CompressionFailure {
@@ -367,7 +388,7 @@ pub async fn get_track_details(
     service: State<'_, ManagedMetadataService>,
 ) -> Result<TrackDetails, String> {
     let service = Arc::clone(service.inner());
-    tauri::async_runtime::spawn_blocking(move || service.load(&normalized_path(path)).details)
+    tauri::async_runtime::spawn_blocking(move || service.load(&PathBuf::from(path)).details)
         .await
         .map_err(|error| format!("metadata task failed: {error}"))
 }
@@ -378,7 +399,7 @@ pub async fn get_audio_file_info(
     service: State<'_, ManagedMetadataService>,
 ) -> Result<TrackDetails, String> {
     let service = Arc::clone(service.inner());
-    tauri::async_runtime::spawn_blocking(move || service.load_info(&normalized_path(path)))
+    tauri::async_runtime::spawn_blocking(move || service.load_info(&PathBuf::from(path)))
         .await
         .map_err(|error| format!("metadata task failed: {error}"))
 }
@@ -395,7 +416,7 @@ pub async fn get_track_summaries(
     }
     let service = Arc::clone(service.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        let paths = paths.into_iter().map(normalized_path).collect::<Vec<_>>();
+        let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
         service.load_summaries(&paths)
     })
     .await
@@ -404,7 +425,7 @@ pub async fn get_track_summaries(
 
 #[tauri::command]
 pub async fn reveal_audio_file(path: String, app: AppHandle) -> Result<(), String> {
-    let path = normalized_path(path);
+    let path = PathBuf::from(path);
     if !path.is_file() {
         return Err(format!("音频文件不存在：{}", path.display()));
     }
@@ -773,6 +794,9 @@ pub async fn open_main_settings(app: AppHandle) -> Result<(), DesktopLyricsWindo
     })?;
     window.show().map_err(|error| {
         DesktopLyricsWindowFailure::new("main_window_show_failed", error.to_string())
+    })?;
+    window.unminimize().map_err(|error| {
+        DesktopLyricsWindowFailure::new("main_window_unminimize_failed", error.to_string())
     })?;
     window.set_focus().map_err(|error| {
         DesktopLyricsWindowFailure::new("main_window_focus_failed", error.to_string())

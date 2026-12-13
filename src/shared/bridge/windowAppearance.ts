@@ -8,6 +8,7 @@ export type WindowTheme = "auto" | "light" | "dark";
 
 let initialization: Promise<WindowMaterial> | null = null;
 let synchronizedTheme: WindowTheme | null = null;
+let pendingContent: MutationObserver | null = null;
 let regionObserver: ResizeObserver | null = null;
 
 export function prepareWindowAppearance() {
@@ -86,21 +87,39 @@ function initialWindowTheme(): WindowTheme {
 function applyWindowMaterial(material: WindowMaterial) {
   if (document.documentElement.dataset.windowMaterial === material) return;
   document.documentElement.dataset.windowMaterial = material;
+  pendingContent?.disconnect();
+  pendingContent = null;
   regionObserver?.disconnect();
   regionObserver = null;
   if (material !== "kde_blur" || !isTauriRuntime()) return;
+  let lastRect = "";
   const update = () => {
     const content = document.querySelector(".main-region, .compression-workspace");
     if (!content) return;
     const { x, y, width, height } = content.getBoundingClientRect();
-    void invokeTauri("set_window_blur_content_rect", {
-      rect: { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) },
-    }).catch((error) => console.error("Unable to update KDE blur region", error));
+    const rect = { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
+    const key = JSON.stringify(rect);
+    if (lastRect === key) return;
+    lastRect = key;
+    void invokeTauri("set_window_blur_content_rect", { rect }).catch((error) => {
+      if (lastRect === key) lastRect = "";
+      console.error("Unable to update KDE blur region", error);
+    });
   };
   // Only geometry changes produce requests; playback updates do not touch blur.
-  regionObserver = new ResizeObserver(update);
-  const content = document.querySelector(".main-region, .compression-workspace");
-  if (content) regionObserver.observe(content);
-  regionObserver.observe(document.documentElement);
-  update();
+  const observe = () => {
+    const content = document.querySelector(".main-region, .compression-workspace");
+    if (!content) return false;
+    pendingContent?.disconnect();
+    pendingContent = null;
+    regionObserver = new ResizeObserver(update);
+    regionObserver.observe(content);
+    regionObserver.observe(document.documentElement);
+    update();
+    return true;
+  };
+  if (!observe()) {
+    pendingContent = new MutationObserver(observe);
+    pendingContent.observe(document.documentElement, { childList: true, subtree: true });
+  }
 }

@@ -1,6 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import type { PropsWithChildren } from "react";
-import type { MantineColor } from "@mantine/core";
 import {
   createTheme,
   localStorageColorSchemeManager,
@@ -15,14 +14,14 @@ import i18n, { loadSystemLanguages, resolveLocale } from "../shared/i18n";
 import type { LocalePreference } from "../shared/i18n";
 import type { CompressionPreset } from "../shared/model/compression";
 import { syncCurrentWindowTheme } from "../shared/bridge/windowAppearance";
-import { normalizeSteppedPreference, parseNumberPreference } from "./preferenceValue";
-
-export const accentColors = ["violet", "blue", "green", "pink", "yellow"] as const;
-export type AccentColor = (typeof accentColors)[number];
+import {
+  defaultDesktopLyricsPreferences,
+  type DesktopLyricsPreferences,
+  normalizeDesktopLyricsPreferences,
+  parseNumberPreference,
+} from "./preferenceValue";
 
 interface PreferencesContextValue {
-  accentColor: AccentColor;
-  setAccentColor: (value: AccentColor) => void;
   locale: LocalePreference;
   setLocale: (value: LocalePreference) => void;
   desktopLyrics: DesktopLyricsPreferences;
@@ -31,26 +30,10 @@ interface PreferencesContextValue {
   setCompression: (value: Partial<CompressionPreferences>) => void;
 }
 
-export interface DesktopLyricsPreferences {
-  enabled: boolean;
-  fontSize: number;
-  color: string;
-  textOpacity: number;
-  backgroundOpacity: number;
-}
-
 export interface CompressionPreferences {
   preset: CompressionPreset;
   deleteSource: boolean;
 }
-
-export const defaultDesktopLyricsPreferences: DesktopLyricsPreferences = {
-  enabled: false,
-  fontSize: 30,
-  color: "#ffffff",
-  textOpacity: 100,
-  backgroundOpacity: 20,
-};
 
 const defaultCompressionPreferences: CompressionPreferences = {
   preset: "balanced",
@@ -60,10 +43,43 @@ const defaultCompressionPreferences: CompressionPreferences = {
 const PreferencesContext = createContext<PreferencesContextValue | null>(null);
 const colorSchemeManager = localStorageColorSchemeManager({ key: "resona-color-scheme" });
 
+const theme = createTheme({
+  activeClassName: "resona-active",
+  primaryColor: "violet",
+  primaryShade: { light: 7, dark: 5 },
+  colors: {
+    violet: ["#f6efff", "#eadbff", "#e4cdff", "#ddc0ff", "#d5b3fb", "#cba6f7", "#a576ec", "#8839ef", "#7029d1", "#5b21b6"],
+    green: ["#e8f8e3", "#d5f6cf", "#c6f3be", "#bbedb2", "#aeeaae", "#a6e3a1", "#40a02b", "#287523", "#22631d", "#194e17"],
+    yellow: ["#fff8e8", "#fff3d9", "#fff0cc", "#ffebc0", "#fce6b6", "#f9e2af", "#df8e1d", "#925809", "#794708", "#603605"],
+    dark: ["#cdd6f4", "#bac2de", "#a6adc8", "#9399b2", "#6c7086", "#45475a", "#313244", "#1e1e2e", "#181825", "#11111b"],
+    gray: ["#e6e9ef", "#dce0e8", "#ccd0da", "#bcc0cc", "#acb0be", "#9ca0b0", "#7c7f93", "#6c6f85", "#5c5f77", "#4c4f69"],
+  },
+  autoContrast: true,
+  luminanceThreshold: 0.3,
+  defaultRadius: "sm",
+  fontFamily: "system-ui, sans-serif",
+  fontFamilyMonospace: "ui-monospace, monospace",
+  headings: { fontFamily: "system-ui, sans-serif" },
+  components: {
+    Tooltip: Tooltip.extend({
+      defaultProps: {
+        openDelay: 400,
+        closeDelay: 80,
+        events: { hover: true, focus: true, touch: false },
+        multiline: true,
+        radius: "sm",
+        classNames: { tooltip: "resona-tooltip" },
+      },
+    }),
+    Modal: Modal.extend({
+      defaultProps: {
+        transitionProps: { duration: 180, transition: "pop" },
+      },
+    }),
+  },
+});
+
 export function AppProvider({ children }: PropsWithChildren) {
-  const [accentColor, setAccentColorState] = useState<AccentColor>(() =>
-    readPreference("resona-accent", accentColors, "violet"),
-  );
   const [locale, setLocaleState] = useState<LocalePreference>(() =>
     readPreference("resona-locale", ["system", "zh-CN", "en"] as const, "system"),
   );
@@ -72,39 +88,6 @@ export function AppProvider({ children }: PropsWithChildren) {
   );
   const [compression, setCompressionState] = useState<CompressionPreferences>(() =>
     readCompressionPreferences(),
-  );
-
-  const theme = useMemo(
-    () =>
-      createTheme({
-        activeClassName: "resona-active",
-        primaryColor: accentColor as MantineColor,
-        primaryShade: { light: 7, dark: 5 },
-        autoContrast: true,
-        luminanceThreshold: 0.3,
-        defaultRadius: "sm",
-        fontFamily: "system-ui, sans-serif",
-        fontFamilyMonospace: "ui-monospace, monospace",
-        headings: { fontFamily: "system-ui, sans-serif" },
-        components: {
-          Tooltip: Tooltip.extend({
-            defaultProps: {
-              openDelay: 400,
-              closeDelay: 80,
-              events: { hover: true, focus: true, touch: false },
-              multiline: true,
-              radius: "sm",
-              classNames: { tooltip: "resona-tooltip" },
-            },
-          }),
-          Modal: Modal.extend({
-            defaultProps: {
-              transitionProps: { duration: 180, transition: "pop" },
-            },
-          }),
-        },
-      }),
-    [accentColor],
   );
 
   useEffect(() => {
@@ -128,6 +111,7 @@ export function AppProvider({ children }: PropsWithChildren) {
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
+      if (event.key === "resona-locale") setLocaleState(readPreference("resona-locale", ["system", "zh-CN", "en"] as const, "system"));
       if (event.key?.startsWith("resona-desktop-lyrics-")) {
         setDesktopLyricsState(readDesktopLyricsPreferences());
       }
@@ -141,11 +125,6 @@ export function AppProvider({ children }: PropsWithChildren) {
 
   const value = useMemo<PreferencesContextValue>(
     () => ({
-      accentColor,
-      setAccentColor: (next) => {
-        writePreference("resona-accent", next);
-        setAccentColorState(next);
-      },
       locale,
       setLocale: (next) => {
         writePreference("resona-locale", next);
@@ -169,7 +148,7 @@ export function AppProvider({ children }: PropsWithChildren) {
         setCompressionState(value);
       },
     }),
-    [accentColor, compression, desktopLyrics, locale],
+    [compression, desktopLyrics, locale],
   );
 
   return (
@@ -251,16 +230,6 @@ function readCompressionPreferences(): CompressionPreferences {
       "resona-compression-delete-source",
       defaultCompressionPreferences.deleteSource,
     ),
-  };
-}
-
-function normalizeDesktopLyricsPreferences(value: DesktopLyricsPreferences): DesktopLyricsPreferences {
-  return {
-    enabled: Boolean(value.enabled),
-    fontSize: Math.round(Math.min(64, Math.max(16, value.fontSize))),
-    color: /^#[0-9a-f]{6}$/i.test(value.color) ? value.color : defaultDesktopLyricsPreferences.color,
-    textOpacity: normalizeSteppedPreference(value.textOpacity, 10, 100, 10, 100),
-    backgroundOpacity: normalizeSteppedPreference(value.backgroundOpacity, 0, 90, 10, 20),
   };
 }
 

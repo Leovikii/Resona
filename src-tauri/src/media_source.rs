@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use encoding_rs::{GBK, UTF_16BE, UTF_16LE};
+use crate::filesystem::decode_text;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
@@ -51,7 +50,9 @@ impl MediaSource {
             return physical_duration_ms;
         };
         cue.end_ms
-            .or(physical_duration_ms)
+            .into_iter()
+            .chain(physical_duration_ms)
+            .min()
             .map(|end| end.saturating_sub(cue.start_ms))
     }
 }
@@ -107,6 +108,9 @@ fn parse_cue_for_audio(cue_path: &Path, audio_path: &Path) -> Result<Vec<MediaSo
                 continue;
             };
             let end_ms = starts.iter().skip(index + 1).flatten().next().copied();
+            if end_ms.is_some_and(|end| end <= start_ms) {
+                return Err("CUE track timestamps must increase".to_owned());
+            }
             sources.push(MediaSource {
                 path: audio_path.to_path_buf(),
                 cue: Some(CueTrackSource {
@@ -143,37 +147,25 @@ fn clean(value: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-fn decode_text(bytes: &[u8]) -> Result<Cow<'_, str>, String> {
-    if let Some(bytes) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return std::str::from_utf8(bytes)
-            .map(Cow::Borrowed)
-            .map_err(|error| error.to_string());
-    }
-    if let Some(bytes) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let (text, errors) = UTF_16LE.decode_without_bom_handling(bytes);
-        return (!errors)
-            .then_some(text)
-            .ok_or_else(|| "invalid UTF-16LE CUE".to_owned());
-    }
-    if let Some(bytes) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let (text, errors) = UTF_16BE.decode_without_bom_handling(bytes);
-        return (!errors)
-            .then_some(text)
-            .ok_or_else(|| "invalid UTF-16BE CUE".to_owned());
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return Ok(Cow::Borrowed(text));
-    }
-    let (text, errors) = GBK.decode_without_bom_handling(bytes);
-    (!errors)
-        .then_some(text)
-        .ok_or_else(|| "unsupported CUE encoding".to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn invalid_cue_order_falls_back_to_the_audio_file() {
+        let root = tempfile::tempdir().unwrap();
+        let audio = root.path().join("album.flac");
+        let cue = root.path().join("album.cue");
+        fs::write(&audio, []).unwrap();
+        for second in ["00:05:00", "00:04:00"] {
+            fs::write(&cue, format!("FILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:05:00\n  TRACK 02 AUDIO\n    INDEX 01 {second}\n")).unwrap();
+            assert_eq!(
+                expand_same_name_cue(&audio, std::slice::from_ref(&cue)),
+                vec![MediaSource::file(audio.clone())]
+            );
+        }
+    }
 
     #[test]
     fn expands_matching_cue_into_bounded_tracks() {
@@ -203,6 +195,8 @@ mod tests {
             tracks[0].cue.as_ref().and_then(|cue| cue.end_ms),
             Some(190_200)
         );
+        assert_eq!(tracks[0].duration_ms(Some(100_000)), Some(100_000));
+        assert_eq!(tracks[1].duration_ms(Some(100_000)), Some(0));
         assert_eq!(tracks[1].display_name(), "Second");
         let _ = fs::remove_dir_all(root);
     }

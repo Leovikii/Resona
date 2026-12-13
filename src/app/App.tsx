@@ -3,7 +3,8 @@ import { localizeFailure } from "../shared/i18n/playbackFailure";
 import { Hint } from "../shared/ui/Hint";
 import { useFileImportActivity } from "../shared/bridge/useFileImportActivity";
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode, WheelEvent } from "react";
+import type { ReactNode } from "react";
+import { useWheelHandler } from "../shared/ui/useWheelHandler";
 import { onFileDragDropEvent } from "../shared/bridge/fileDrop";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -86,7 +87,7 @@ import type {
 import type { PlaybackSnapshot } from "../shared/model/playback";
 import type { LyricsSnapshot } from "../shared/model/lyrics";
 import type { TrackDetails } from "../shared/model/metadata";
-import { fileNameFromPath, formatBytes, formatDuration } from "../shared/utils/format";
+import { fileNameFromPath, formatBytes, formatDuration, formatSampleRate } from "../shared/utils/format";
 import { playlistDropPosition } from "../shared/ui/playlistDropPosition";
 import { listInsertionPositionAtY, usePointerReorder } from "../shared/ui/usePointerReorder";
 import { scrollViewportAtPointer, type ScrollAxis } from "../shared/ui/edgeAutoScroll";
@@ -406,7 +407,8 @@ export default function App() {
         const position = target.kind === "track-gap" ? target.position : null;
         void actions.addItems(target.playlistId, event.payload.paths, position).then((result) => {
           if (!result) return;
-          setSelection({ kind: "user", playlistId: target.playlistId });
+          actions.selectImportedPlaylist(result.playlist.id, result.items);
+          setSelection({ kind: "user", playlistId: result.playlist.id });
           void playbackActions.refresh();
         });
       }
@@ -493,7 +495,7 @@ export default function App() {
     void library.deletePlaylist(playlistId).then(async (deleted) => {
       if (!deleted) return;
       await Promise.all([playback.refresh(), playback.reloadDefaultPlaylist()]);
-      setSelection({ kind: "default" });
+      setSelection((current) => current.kind === "user" && current.playlistId === playlistId ? { kind: "default" } : current);
     });
   }, [library.deletePlaylist, playback.refresh, playback.reloadDefaultPlaylist]);
   const deleteOtherUserPlaylists = useCallback((keepId: number | null) => {
@@ -647,7 +649,7 @@ export default function App() {
             )}
             {selection.kind === "user" && (
               <MemoUserPlaylistView
-                busy={playback.busy || library.loading || fileImport.busy}
+                busy={playback.busy || library.loading || library.mutating || fileImport.busy}
                 currentCue={playback.currentItem?.cue ?? null}
                 currentPath={playback.selectedPath}
                 dropTarget={dropTarget}
@@ -725,7 +727,7 @@ export default function App() {
             label={t("library.name")}
             onChange={(event) => setPlaylistName(event.currentTarget.value)}
             onKeyDown={(event) => {
-              if (event.key !== "Enter") return;
+              if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
               event.preventDefault();
               const name = playlistName.trim();
               if (!name || library.loading || fileImport.busy) return;
@@ -776,7 +778,7 @@ export default function App() {
                 name: event.currentTarget.value,
               })}
               onKeyDown={(event) => {
-                if (event.key !== "Enter") return;
+                if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
                 event.preventDefault();
                 const name = playlistDialog.name.trim();
                 if (!name) return;
@@ -1008,6 +1010,7 @@ function Sidebar({
               <div key={playlist.id}>
                 <PlaylistNavItem
                   active={selection.kind === "user" && selection.playlistId === playlist.id}
+                  moveDisabled={moveDisabled}
                   dragging={reorder.draggedId === playlist.id}
                   dropActive={dropTarget?.kind === "playlist" && dropTarget.playlistId === playlist.id}
                   contextMenuItems={[
@@ -1120,10 +1123,11 @@ function NavButton({ active, icon, label, onClick }: {
   );
 }
 
-function PlaylistNavItem({ active, contextMenuItems, dragging, dropActive, label, onClick, onDelete, onPointerCancel, onPointerDown, onPointerMove, onPointerUp, order, playing, playlistId, reorderPosition }: {
+function PlaylistNavItem({ moveDisabled, active, contextMenuItems, dragging, dropActive, label, onClick, onDelete, onPointerCancel, onPointerDown, onPointerMove, onPointerUp, order, playing, playlistId, reorderPosition }: {
   active: boolean;
   contextMenuItems: AppContextMenuItem[];
   dragging?: boolean;
+  moveDisabled?: boolean;
   dropActive?: boolean;
   label: string;
   onClick: () => void;
@@ -1167,7 +1171,7 @@ function PlaylistNavItem({ active, contextMenuItems, dragging, dropActive, label
         <OverflowMarquee className="nav-label" text={label} />
         </UnstyledButton>
       </AppContextMenu>
-      {onDelete && <Hint label={t("library.delete")}><ActionIcon aria-label={t("library.delete")} className="playlist-nav-delete" color="red" onClick={(event) => { event.stopPropagation(); onDelete(); }} size="sm" variant="subtle"><Trash2 size={14} /></ActionIcon></Hint>}
+      {onDelete && <Hint label={t("library.delete")}><ActionIcon aria-label={t("library.delete")} className="playlist-nav-delete" disabled={moveDisabled} color="red" onClick={(event) => { event.stopPropagation(); onDelete(); }} size="sm" variant="subtle"><Trash2 size={14} /></ActionIcon></Hint>}
     </div>
   );
 }
@@ -1337,10 +1341,18 @@ function UserPlaylistView({
 }) {
   const { t } = useTranslation();
   const [name, setName] = useState(playlist?.name ?? "");
+  const renameRevision = useRef(0);
+  const cancelRename = useRef(false);
   const trackViewportRef = useRef<HTMLDivElement | null>(null);
   const summaryPaths = useMemo(() => items.map((item) => item.path), [items]);
   const summaries = useTrackSummaries(summaryPaths);
-  useEffect(() => setName(playlist?.name ?? ""), [playlist?.id, playlist?.name]);
+  useEffect(() => {
+    renameRevision.current++;
+    setName(playlist?.name ?? "");
+  }, [playlist?.id, playlist?.name]);
+  useEffect(() => {
+    if (!itemsLoading && items.length === 0 && locateRequest) onLocateHandled(locateRequest.id);
+  }, [itemsLoading, items.length, locateRequest, onLocateHandled]);
 
   if (!playlist) return <EmptyView icon={<ListMusic />} label={t("library.selectPrompt")} />;
   return (
@@ -1349,12 +1361,26 @@ function UserPlaylistView({
         <TextInput
           aria-label={t("library.name")}
           className="playlist-name-input"
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || !["Escape", "Enter"].includes(event.key)) return;
+            event.preventDefault();
+            cancelRename.current = event.key === "Escape";
+            event.currentTarget.blur();
+          }}
           onBlur={() => {
             const next = name.trim();
-            if (!next) setName(playlist.name);
-            else if (next !== playlist.name) void onRename(next);
+            const revision = ++renameRevision.current;
+            if (cancelRename.current || !next || next === playlist.name) {
+              cancelRename.current = false;
+              setName(playlist.name);
+              return;
+            }
+            setName(next);
+            void onRename(next).then((saved) => {
+              if (!saved && revision === renameRevision.current) setName(playlist.name);
+            });
           }}
-          onChange={(event) => setName(event.currentTarget.value)}
+          onChange={(event) => { renameRevision.current++; setName(event.currentTarget.value); }}
           value={name}
         />
         <AddMediaMenu
@@ -1588,7 +1614,6 @@ function PlayerBar({ busy, canLocateCurrentTrack, compact, desktopLyrics, detail
         <img
           alt=""
           className="mini-artwork-image"
-          data-placeholder={!details?.artworkDataUrl || undefined}
           draggable={false}
           src={details?.artworkDataUrl ?? artworkPlaceholder}
         />
@@ -1622,7 +1647,12 @@ function PlayerBar({ busy, canLocateCurrentTrack, compact, desktopLyrics, detail
         max={Math.max(snapshot.durationMs ?? 0, 1)}
         min={0}
         onChange={seek.setDragPosition}
-        onChangeEnd={(value) => void seek.requestSeek(value)}
+        step={1000}
+        onChangeEnd={(value) => {
+          const focused = document.activeElement;
+          if (focused instanceof HTMLElement && focused.closest(".player-progress")) focused.blur();
+          void seek.requestSeek(value);
+        }}
         size="xs"
         value={Math.min(seek.displayPositionMs, Math.max(snapshot.durationMs ?? 0, 1))}
       />
@@ -1797,7 +1827,7 @@ function VolumeButton({ busy, onChange, onChangeEnd, volume, feedback }: {
   const open = manualOpen || keyboardOpen;
   const setOpen = (value: boolean) => { setManualOpen(value); setKeyboardOpen(false); };
   const VolumeIcon = volume === 0 ? VolumeX : volume < 50 ? Volume1 : Volume2;
-  const adjustWithWheel = (event: WheelEvent<HTMLDivElement>) => {
+  const volumeWheelRef = useWheelHandler((event) => {
     event.preventDefault();
     event.stopPropagation();
     if (busy || event.deltaY === 0) return;
@@ -1805,7 +1835,7 @@ function VolumeButton({ busy, onChange, onChangeEnd, volume, feedback }: {
     if (next === volume) return;
     onChange(next);
     onChangeEnd(next);
-  };
+  });
   return (
     <Popover
       onChange={setOpen}
@@ -1835,8 +1865,8 @@ function VolumeButton({ busy, onChange, onChangeEnd, volume, feedback }: {
         className="player-volume-popover"
         onFocusCapture={() => setOpen(true)}
         onPointerDown={() => setOpen(true)}
-        onWheel={adjustWithWheel}
-        role={manualOpen ? "dialog" : "group"}
+        ref={volumeWheelRef}
+        role="group"
       >
         <Text className="player-volume-value" fw={650} size="xs">{Math.round(volume)}%</Text>
         <Slider
@@ -2062,7 +2092,6 @@ function FullPlayerView({ compact, cue, details, error, loading, lyrics, onClose
     <div className="full-player-artwork">
       <img
         alt=""
-        data-placeholder={!details?.artworkDataUrl || undefined}
         draggable={false}
         src={details?.artworkDataUrl ?? artworkPlaceholder}
       />
@@ -2230,11 +2259,6 @@ function formatOutputAudioInfo(
       : null,
     output.activeDeviceName,
   ].filter(Boolean).join(" · ");
-}
-
-function formatSampleRate(sampleRate: number) {
-  const kilohertz = sampleRate / 1_000;
-  return `${Number.isInteger(kilohertz) ? kilohertz : kilohertz.toFixed(1)} kHz`;
 }
 
 function EmptyView({ icon, label }: { icon: ReactNode; label: string }) {

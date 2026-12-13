@@ -1,3 +1,4 @@
+import { errorMessage } from "../../shared/utils/format";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { invokeTauri, isTauriRuntime } from "../../shared/bridge/tauri";
@@ -18,6 +19,8 @@ export function useAudioCompression() {
     preview && new URLSearchParams(window.location.search).get("preview") === "ready"
       ? previewScan(["C:\\Music"])
       : emptyCompressionScanSnapshot);
+  const scanRef = useRef(scan);
+  scanRef.current = scan;
   const requestRef = useRef(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,7 +76,7 @@ export function useAudioCompression() {
       const next = isTauriRuntime()
         ? await invokeTauri<CompressionScanSnapshot>(command, { paths })
         : command === "scan_audio_compression_inputs" ? previewScan(paths)
-        : command === "remove_audio_compression_inputs" ? removePreviewNodes(scan, new Set(paths))
+        : command === "remove_audio_compression_inputs" ? removePreviewNodes(scanRef.current, new Set(paths))
         : emptyCompressionScanSnapshot;
       setScan(next);
       setSnapshot(isTauriRuntime()
@@ -88,7 +91,7 @@ export function useAudioCompression() {
       requestRef.current = false;
       setPending(false);
     }
-  }, [scan]);
+  }, []);
 
   const addInputs = useCallback((paths: string[]) => changeInputs("scan_audio_compression_inputs", paths), [changeInputs]);
   const removeInputs = useCallback((paths: string[]) => changeInputs("remove_audio_compression_inputs", paths), [changeInputs]);
@@ -257,11 +260,4 @@ function countFiles(nodes: CompressionScanSnapshot["roots"]): number {
     (total, node) => total + (node.kind === "file" ? 1 : 0) + countFiles(node.children),
     0,
   );
-}
-
-function errorMessage(error: unknown) {
-  if (typeof error === "object" && error !== null && "message" in error) {
-    return String((error as { message: unknown }).message);
-  }
-  return String(error);
 }

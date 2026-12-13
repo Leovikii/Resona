@@ -69,6 +69,17 @@ try {
     $expectedParent = [IO.Path]::GetFullPath([Environment]::GetFolderPath('LocalApplicationData'))
     if ((Split-Path ([IO.Path]::GetFullPath($profile)) -Parent) -ne $expectedParent -or
         (Split-Path $profile -Leaf) -ne $testId) { throw 'Unexpected test profile path' }
-    if (Test-Path -LiteralPath $profile) { Remove-Item -LiteralPath $profile -Recurse -Force }
-    Pop-Location
+    try {
+        for ($attempt = 0; Test-Path -LiteralPath $profile; $attempt++) {
+            try {
+                Remove-Item -LiteralPath $profile -Recurse -Force -ErrorAction Stop
+                break
+            } catch [IO.IOException] {
+                if ($attempt -ge 20) { throw }
+                Start-Sleep -Milliseconds 250
+            }
+        }
+    } finally {
+        Pop-Location
+    }
 }

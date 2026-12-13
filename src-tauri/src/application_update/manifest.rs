@@ -21,6 +21,7 @@ impl BuildIdentity {
             run_attempt: option_env!("RESONA_BUILD_ATTEMPT")?.parse().ok()?,
             sha: option_env!("RESONA_BUILD_SHA")?.to_owned(),
         })
+        .filter(Self::valid)
     }
 
     pub fn id(&self) -> String {

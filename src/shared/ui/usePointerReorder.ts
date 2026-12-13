@@ -46,6 +46,8 @@ export function usePointerReorder<T extends ReorderItem>({
       window.cancelAnimationFrame(edgeScrollFrameRef.current);
       edgeScrollFrameRef.current = null;
     }
+    const drag = dragRef.current;
+    if (drag?.captureElement.hasPointerCapture(drag.pointerId)) drag.captureElement.releasePointerCapture(drag.pointerId);
     dragRef.current = null;
     pointerRef.current = null;
     targetIndexRef.current = null;
@@ -53,6 +55,14 @@ export function usePointerReorder<T extends ReorderItem>({
     setInsertionPosition(null);
     setTargetIndex(null);
   }, []);
+
+  useEffect(() => {
+    if (disabled) {
+      reset();
+      suppressClickRef.current = false;
+    }
+    return reset;
+  }, [disabled, reset]);
 
   const updateTarget = useCallback((clientX: number, clientY: number) => {
     const drag = dragRef.current;
@@ -72,16 +82,16 @@ export function usePointerReorder<T extends ReorderItem>({
   }, [axis, items]);
 
   const scheduleEdgeScroll = useCallback(() => {
-    if (!scrollViewportRef?.current || edgeScrollFrameRef.current !== null) return;
+    if (edgeScrollFrameRef.current !== null) return;
     const tick = () => {
       edgeScrollFrameRef.current = null;
       const drag = dragRef.current;
       const pointer = pointerRef.current;
-      const viewport = scrollViewportRef.current;
-      if (!drag?.active || !pointer || !viewport) return;
-      if (!scrollViewportAtPointer(viewport, axis, pointer.x, pointer.y)) return;
+      const viewport = scrollViewportRef?.current;
+      if (!drag?.active || !pointer) return;
+      const scrolling = viewport && scrollViewportAtPointer(viewport, axis, pointer.x, pointer.y);
       updateTarget(pointer.x, pointer.y);
-      edgeScrollFrameRef.current = window.requestAnimationFrame(tick);
+      if (scrolling) edgeScrollFrameRef.current = window.requestAnimationFrame(tick);
     };
     edgeScrollFrameRef.current = window.requestAnimationFrame(tick);
   }, [axis, scrollViewportRef, updateTarget]);
@@ -117,17 +127,15 @@ export function usePointerReorder<T extends ReorderItem>({
       setDraggedId(drag.itemId);
     }
     pointerRef.current = { x: event.clientX, y: event.clientY };
-    updateTarget(event.clientX, event.clientY);
     scheduleEdgeScroll();
-  }, [onDragStart, scheduleEdgeScroll, updateTarget]);
+  }, [onDragStart, scheduleEdgeScroll]);
 
   const finish = useCallback((pointerId: number, cancelled: boolean) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== pointerId) return;
-    if (drag.captureElement.hasPointerCapture(pointerId)) {
-      drag.captureElement.releasePointerCapture(pointerId);
-    }
-    if (drag.active && !cancelled) {
+    if (drag.active && !cancelled && !disabled) {
+      const pointer = pointerRef.current;
+      if (pointer && edgeScrollFrameRef.current !== null) updateTarget(pointer.x, pointer.y);
       suppressClickRef.current = true;
       window.setTimeout(() => {
         suppressClickRef.current = false;
@@ -139,7 +147,7 @@ export function usePointerReorder<T extends ReorderItem>({
       suppressClickRef.current = false;
     }
     reset();
-  }, [items, onMove, reset]);
+  }, [disabled, items, onMove, reset, updateTarget]);
 
   useEffect(() => {
     const finishPointer = (event: PointerEvent) => finish(event.pointerId, false);

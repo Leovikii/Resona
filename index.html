@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101113" />
+    <meta name="theme-color" content="#1e1e2e" />
     <script>
       (() => {
         const windowKind = new URLSearchParams(location.search).get("window");
@@ -22,15 +22,8 @@
         document.documentElement.dataset.mantineColorScheme = scheme;
       })();
     </script>
-    <style>
-      html, body, #root { margin: 0; min-height: 100%; background: #101113; }
-      html[data-mantine-color-scheme="light"],
-      html[data-mantine-color-scheme="light"] body,
-      html[data-mantine-color-scheme="light"] #root { background: #fff; }
-      html[data-window="desktop-lyrics"],
-      html[data-window="desktop-lyrics"] body,
-      html[data-window="desktop-lyrics"] #root { background: transparent; }
-    </style>
+    <link rel="stylesheet" href="/boot.css" />
+    <link rel="icon" href="/assets/resona-icon.svg" />
     <title>Resona</title>
   </head>
   <body>

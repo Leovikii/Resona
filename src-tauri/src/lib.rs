@@ -139,15 +139,10 @@ pub fn run() {
                 "application setup started: version={}",
                 env!("CARGO_PKG_VERSION")
             );
-            let legacy_data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|error| std::io::Error::other(format!("无法定位应用数据目录：{error}")))?;
             let data_dir = app
                 .path()
                 .app_local_data_dir()
                 .map_err(|error| std::io::Error::other(format!("无法定位本地应用数据目录：{error}")))?;
-            migrate_legacy_data_directory(&legacy_data_dir, &data_dir)?;
             std::fs::create_dir_all(&data_dir)?;
             let ffmpeg_dependency = FfmpegDependencyService::new(&data_dir);
             let (ffmpeg, _) = ffmpeg_dependency.binary_paths();
@@ -380,24 +375,20 @@ pub fn run() {
                                     std::thread::sleep(std::time::Duration::from_millis(100));
                                     continue;
                                 };
-                                let resource_dir = app_handle.path().resource_dir();
-                                let artwork_placeholder_path = resource_dir
-                                    .as_ref()
-                                    .map(|directory| {
-                                        directory.join("icons").join("default-artwork.png")
-                                    })
-                                    .unwrap_or_else(|_| {
-                                        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                                            .join("icons")
-                                            .join("default-artwork.png")
-                                    });
-                                let artwork_cache_dir = app_handle
-                                    .path()
-                                    .app_cache_dir()
-                                    .unwrap_or_else(|_| {
-                                        std::env::temp_dir().join("Resona")
-                                    })
-                                    .join("smtc-artwork");
+                                let cache = app_handle.path().app_cache_dir().unwrap_or_else(|error| {
+                                    log::warn!("Media cache path unavailable: {error}");
+                                    std::env::temp_dir().join("Resona")
+                                });
+                                let resource_dir = app_handle.path().resource_dir().map(|dir| {
+                                    platform::taskbar::media_resources(dir.clone(), &cache)
+                                        .unwrap_or_else(|error| {
+                                            log::warn!("Embedded media resources unavailable: {error}");
+                                            dir
+                                        })
+                                });
+                                let artwork_placeholder_path = resource_dir.as_ref()
+                                    .unwrap_or(&cache).join("icons/default-artwork.png");
+                                let artwork_cache_dir = cache.join("smtc-artwork");
                                 match platform::media_session::MediaSessionAdapter::start(
                                     hwnd.0 as isize,
                                     Arc::clone(&playback),
@@ -493,6 +484,7 @@ pub(crate) fn perform_application_exit(app: &tauri::AppHandle) {
     app.exit(0);
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn restart_after_update(app: &tauri::AppHandle) {
     if !app.state::<Arc<ApplicationLifetimeService>>().begin_exit() {
         return;
@@ -539,48 +531,6 @@ fn restore_playback_preferences(engine: &Arc<RodioPlaybackEngine>, database: &Pe
             let _ = engine.select_output_device(None);
         }
     }
-}
-
-fn migrate_legacy_data_directory(
-    legacy_data_dir: &std::path::Path,
-    local_data_dir: &std::path::Path,
-) -> std::io::Result<()> {
-    if legacy_data_dir == local_data_dir || !legacy_data_dir.is_dir() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(local_data_dir)?;
-    const APP_OWNED_FILES: &[&str] = &[
-        "resona.sqlite3",
-        "resona.sqlite3-wal",
-        "resona.sqlite3-shm",
-        "main-window.json",
-        "audio-compression-window.json",
-        "desktop-lyrics-window.json",
-        "application-lifetime.json",
-    ];
-    for name in APP_OWNED_FILES {
-        let source = legacy_data_dir.join(name);
-        let target = local_data_dir.join(name);
-        if !source.is_file() || target.exists() {
-            continue;
-        }
-        if let Err(rename_error) = std::fs::rename(&source, &target) {
-            std::fs::copy(&source, &target).map_err(|copy_error| {
-                std::io::Error::other(format!(
-                    "failed to migrate {} from roaming to local app data (rename: {rename_error}; copy: {copy_error})",
-                    source.display()
-                ))
-            })?;
-            std::fs::remove_file(&source)?;
-        }
-    }
-    if legacy_data_dir
-        .read_dir()
-        .is_ok_and(|mut entries| entries.next().is_none())
-    {
-        let _ = std::fs::remove_dir(legacy_data_dir);
-    }
-    Ok(())
 }
 
 fn persist_playback_session(app: &tauri::AppHandle) {
@@ -721,41 +671,5 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-    }
-
-    use super::migrate_legacy_data_directory;
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn legacy_roaming_data_moves_to_local_without_overwriting_newer_state() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "resona-data-migration-{}-{unique}",
-            std::process::id()
-        ));
-        let roaming = root.join("roaming");
-        let local = root.join("local");
-        fs::create_dir_all(&roaming).expect("roaming directory");
-        fs::create_dir_all(&local).expect("local directory");
-        fs::write(roaming.join("resona.sqlite3"), b"legacy").expect("legacy database");
-        fs::write(roaming.join("main-window.json"), b"legacy-window").expect("legacy window");
-        fs::write(local.join("main-window.json"), b"local-window").expect("local window");
-
-        migrate_legacy_data_directory(&roaming, &local).expect("migration");
-
-        assert_eq!(
-            fs::read(local.join("resona.sqlite3")).expect("migrated database"),
-            b"legacy"
-        );
-        assert_eq!(
-            fs::read(local.join("main-window.json")).expect("preserved local window"),
-            b"local-window"
-        );
-        assert!(roaming.join("main-window.json").is_file());
-        fs::remove_dir_all(root).expect("cleanup");
     }
 }

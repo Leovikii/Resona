@@ -15,5 +15,7 @@ pub fn platform_key() -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
 mod arch;
+#[cfg(target_os = "linux")]
 pub use arch::{prepare, PreparedUpdate};

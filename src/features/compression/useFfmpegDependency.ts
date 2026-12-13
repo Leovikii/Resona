@@ -1,3 +1,4 @@
+import { errorMessage } from "../../shared/utils/format";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { invokeTauri, isTauriRuntime } from "../../shared/bridge/tauri";
@@ -117,11 +118,4 @@ export function useFfmpegDependency() {
     refresh,
     snapshot,
   };
-}
-
-function errorMessage(error: unknown) {
-  if (typeof error === "object" && error !== null && "message" in error) {
-    return String((error as { message: unknown }).message);
-  }
-  return String(error);
 }

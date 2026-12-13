@@ -139,6 +139,7 @@ pub struct ApplicationUpdateService {
     stage: Mutex<UpdateStage>,
     operation_active: AtomicBool,
     cancel_requested: AtomicBool,
+    #[cfg(target_os = "linux")]
     prepared: Mutex<Option<(String, bool, crate::platform::distribution::PreparedUpdate)>>,
 }
 
@@ -173,6 +174,7 @@ impl ApplicationUpdateService {
             stage: Mutex::new(UpdateStage::default()),
             operation_active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
             prepared: Mutex::new(None),
         }
     }
@@ -201,6 +203,7 @@ impl ApplicationUpdateService {
         enabled: bool,
     ) -> Result<ApplicationUpdateSnapshot, ApplicationUpdateFailure> {
         let _guard = self.begin_operation("update_install_busy")?;
+        #[cfg(target_os = "linux")]
         self.prepared.lock().map_err(updater_failure)?.take();
         self.selected.lock().map_err(updater_failure)?.take();
         *self.stage.lock().map_err(updater_failure)? = UpdateStage::default();
@@ -221,6 +224,7 @@ impl ApplicationUpdateService {
         self: &Arc<Self>,
     ) -> Result<ApplicationUpdateCheckResult, ApplicationUpdateFailure> {
         let _guard = self.begin_operation("update_check_busy")?;
+        #[cfg(target_os = "linux")]
         self.prepared.lock().map_err(updater_failure)?.take();
         *self.stage.lock().map_err(updater_failure)? = UpdateStage::default();
         let service = Arc::clone(self);
@@ -246,6 +250,7 @@ impl ApplicationUpdateService {
         let result = self.install_inner(app, expected_tag, confirm).await;
         if result.is_err() {
             *self.stage.lock().map_err(updater_failure)? = UpdateStage::default();
+            #[cfg(target_os = "linux")]
             self.prepared.lock().map_err(updater_failure)?.take();
         }
         result
@@ -314,6 +319,14 @@ impl ApplicationUpdateService {
                 "selected version is not an allowed update",
             ));
         }
+        #[cfg(not(target_os = "linux"))]
+        if confirm {
+            return Err(ApplicationUpdateFailure::new(
+                "update_selection_expired",
+                "No package is awaiting confirmation",
+            ));
+        }
+        #[cfg(target_os = "linux")]
         if confirm {
             let (tag, preview, plan) = self
                 .prepared
@@ -440,7 +453,8 @@ impl ApplicationUpdateService {
             });
         self.lock_install_cancel()?.take();
         let bytes = bytes?.map_err(updater_failure)?;
-        if cfg!(target_os = "linux") {
+        #[cfg(target_os = "linux")]
+        {
             self.phase("preparing")?;
             let version = selected.version.to_string();
             let plan = tauri::async_runtime::spawn_blocking(move || {
@@ -455,13 +469,22 @@ impl ApplicationUpdateService {
                 changes,
             };
             Ok(())
-        } else {
-            let compression = app.state::<Arc<crate::compression::CompressionService>>();
-            let _install_guard = compression.system_install_guard().map_err(|error| {
-                ApplicationUpdateFailure::new("update_file_tasks_busy", error.message)
-            })?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let compression = Arc::clone(
+                app.state::<Arc<crate::compression::CompressionService>>()
+                    .inner(),
+            );
             self.phase("installing")?;
-            update.install(bytes).map_err(updater_failure)?;
+            tauri::async_runtime::spawn_blocking(move || {
+                let _install_guard = compression.system_install_guard().map_err(|error| {
+                    ApplicationUpdateFailure::new("update_file_tasks_busy", error.message)
+                })?;
+                update.install(bytes).map_err(updater_failure)
+            })
+            .await
+            .map_err(updater_failure)??;
             self.phase("")
         }
     }

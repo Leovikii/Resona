@@ -1,7 +1,39 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-labelledby="title desc">
   <title id="title">Resona default artwork</title>
-  <desc id="desc">A black vinyl record with a deep violet rim and rose-red center label.</desc>
-  <circle cx="24" cy="24" r="19" fill="#440080" stroke="#a000ff" stroke-width="2"/>
-  <circle cx="24" cy="24" r="16" fill="#10091a"/>
-  <circle cx="24" cy="24" r="5.5" fill="#ff4081"/>
+  <desc id="desc">A Catppuccin Mocha slate-violet surface with subtle resonance rings and the Resona folded R ribbon.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#27273b"/>
+      <stop offset="100%" stop-color="#181825"/>
+    </linearGradient>
+    <linearGradient id="stem" x1="11.5" y1="8" x2="11.5" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5b21b6"/>
+      <stop offset="30%" stop-color="#8839ef"/>
+      <stop offset="100%" stop-color="#cba6f7"/>
+    </linearGradient>
+    <linearGradient id="leg" x1="22" y1="28" x2="36" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5b21b6"/>
+      <stop offset="44%" stop-color="#8839ef"/>
+      <stop offset="100%" stop-color="#cba6f7"/>
+    </linearGradient>
+    <linearGradient id="topArm" x1="7" y1="4" x2="40" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e9d5ff"/>
+      <stop offset="50%" stop-color="#cba6f7"/>
+      <stop offset="100%" stop-color="#8839ef"/>
+    </linearGradient>
+    <linearGradient id="midReturn" x1="41" y1="20" x2="17" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e9d5ff"/>
+      <stop offset="44%" stop-color="#cba6f7"/>
+      <stop offset="100%" stop-color="#8839ef"/>
+    </linearGradient>
+  </defs>
+  <rect width="48" height="48" fill="url(#bg)"/>
+  <circle cx="24" cy="24" r="19" fill="none" stroke="#cba6f7" stroke-opacity="0.12" stroke-width="1"/>
+  <circle cx="24" cy="24" r="13.5" fill="none" stroke="#b4befe" stroke-opacity="0.16" stroke-width="1"/>
+  <g transform="translate(9.6 9.6) scale(0.6)">
+    <path d="M6 12.2C6 8.5 9.6 7.3 13.4 9.2L17 11.1V43.8Q17 46 14.8 46H8.2Q6 46 6 43.8Z" fill="url(#stem)"/>
+    <path d="M17.2 29.4L26.8 25.2L39.8 43.4C40.7 44.7 39.8 46 38.2 46H29.6C28.4 46 27.4 45.4 26.7 44.4Z" fill="url(#leg)"/>
+    <path d="M6 12.2C6 5.5 12.4 1.3 18.6 4.5L38.4 15.1C42.8 17.4 42.9 23.6 38.6 26L33.2 21.1L13.4 10.6C10.1 8.9 6 10.1 6 13.4Z" fill="url(#topArm)"/>
+    <path d="M38.4 15.1C43.1 17.6 43.2 24.3 38.4 26.8L17 38.2V27.6L34.7 18.2C36.6 17.2 37.5 16.2 38.4 15.1Z" fill="url(#midReturn)"/>
+  </g>
 </svg>

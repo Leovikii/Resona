@@ -12,11 +12,15 @@ export function fileNameFromPath(path: string | null | undefined) {
   return path?.split(/[\\/]/).pop() ?? "";
 }
 
-export function directoryOf(path: string) {
-  const separator = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
-  if (separator < 0) return null;
-  if (separator === 2 && path[1] === ":") return path.slice(0, 3);
-  return separator > 0 ? path.slice(0, separator) : path.slice(0, 1);
+export function formatSampleRate(sampleRate: number) {
+  const kilohertz = sampleRate / 1_000;
+  return `${Number.isInteger(kilohertz) ? kilohertz : kilohertz.toFixed(1)} kHz`;
+}
+
+export function errorMessage(error: unknown) {
+  return typeof error === "object" && error !== null && "message" in error
+    ? String(error.message)
+    : String(error);
 }
 
 export function formatBytes(bytes: number | null | undefined) {

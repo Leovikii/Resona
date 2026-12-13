@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 
 import { useAudioFileInfo } from "../features/metadata/useAudioFileInfo";
 import { revealAudioFile } from "../shared/bridge/fileExplorer";
-import { formatBytes, formatDuration } from "../shared/utils/format";
+import { formatBytes, formatDuration, formatSampleRate } from "../shared/utils/format";
 
 export function AudioFileInfoDialog({ onClose, path }: {
   onClose: () => void;
@@ -28,7 +28,7 @@ export function AudioFileInfoDialog({ onClose, path }: {
     [t("metadata.date"), details.date],
     [t("metadata.codec"), details.codec],
     [t("metadata.bitrate"), details.audioBitrate ? `${details.audioBitrate} kbps` : null],
-    [t("metadata.sampleRate"), sampleRate(details.sampleRate)],
+    [t("metadata.sampleRate"), details.sampleRate ? formatSampleRate(details.sampleRate) : null],
     [t("metadata.bitDepth"), details.bitDepth ? `${details.bitDepth} bit` : null],
     [t("metadata.channelCount"), details.channels ? t("metadata.channels", { count: details.channels }) : null],
     [t("metadata.duration"), details.durationMs !== null ? formatDuration(details.durationMs) : null],
@@ -74,10 +74,4 @@ export function AudioFileInfoDialog({ onClose, path }: {
 function numberedValue(value: number | null, total: number | null) {
   if (value === null) return null;
   return total === null ? String(value) : `${value} / ${total}`;
-}
-
-function sampleRate(value: number | null) {
-  if (value === null) return null;
-  const kilohertz = value / 1000;
-  return `${Number.isInteger(kilohertz) ? kilohertz : kilohertz.toFixed(1)} kHz`;
 }

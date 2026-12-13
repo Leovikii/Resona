@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { isAudioDialogOpen } from "../../shared/bridge/audioDialog";
 import { invokeTauri, isTauriRuntime } from "../../shared/bridge/tauri";
 import { previewSnapshot, type PlaybackFailure, type PlaybackSnapshot } from "../../shared/model/playback";
-import { createControlQueue, interactiveSelector, previewPlaybackControl, playbackControlForKey, type PlaybackControl } from "./playbackShortcuts";
+import { createControlQueue, interactiveSelector, textInputSelector, previewPlaybackControl, playbackControlForKey, type PlaybackControl } from "./playbackShortcuts";
 
 export function usePlaybackShortcuts(options: {
   blocked?: boolean;
@@ -34,23 +34,36 @@ export function usePlaybackShortcuts(options: {
     const blocked = () => optionsRef.current.blocked || isAudioDialogOpen()
       || document.visibilityState !== "visible" || !document.hasFocus()
       || [...document.querySelectorAll('[aria-modal="true"],[role="menu"],[role="dialog"]')].some((element) => element.getClientRects().length > 0);
-    const down = (event: KeyboardEvent) => {
+    // Capture arrows before slider and tab handlers. Space keeps native activation.
+    const arrowDown = (event: KeyboardEvent) => {
       const action = playbackControlForKey(event);
-      if (!action || blocked() || event.composedPath().some((node) => node instanceof Element && node.matches(interactiveSelector))) return;
+      if (!action || action === "toggle" || blocked()) return;
+      if (event.composedPath().some((node) => node instanceof Element && node.matches(textInputSelector))) return;
       event.preventDefault();
+      event.stopPropagation();
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && !focused.closest(textInputSelector)) focused.blur();
       queue.push(action, event.repeat);
+    };
+    const down = (event: KeyboardEvent) => {
+      if (playbackControlForKey(event) !== "toggle" || blocked()) return;
+      if (event.composedPath().some((node) => node instanceof Element && node.matches(interactiveSelector))) return;
+      event.preventDefault();
+      queue.push("toggle", event.repeat);
     };
     const up = (event: KeyboardEvent) => {
       const action = playbackControlForKey({ key: event.key, repeat: false, defaultPrevented: false, isComposing: false, altKey: false, ctrlKey: false, shiftKey: false, metaKey: false });
       if (action) queue.release(action);
     };
     const clear = () => queue.clear();
+    window.addEventListener("keydown", arrowDown, true);
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
     window.addEventListener("blur", clear);
     document.addEventListener("visibilitychange", clear);
     return () => {
       queue.dispose();
+      window.removeEventListener("keydown", arrowDown, true);
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", clear);

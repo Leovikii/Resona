@@ -227,42 +227,62 @@ fn spawn_projection_refresh(
     let (commands, command_receiver) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("resona-tray-projection".to_owned())
-        .spawn(move || loop {
-            if matches!(
-                command_receiver.try_recv(),
-                Ok(TrayProjectionCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected)
-            ) {
-                break;
-            }
-            match projection.recv_timeout(Duration::from_millis(500)) {
-                Ok(projection) => {
-                    let snapshot = projection.playback;
-                    let current = snapshot
-                        .queue
-                        .iter()
-                        .find(|item| Some(item.id) == snapshot.current_item_id);
-                    let label = current
-                        .map(|item| compact_menu_title(&item.display_name))
-                        .unwrap_or_else(|| "未在播放".to_owned());
-                    let controllable = matches!(
-                        snapshot.status,
-                        PlaybackStatus::Playing | PlaybackStatus::Paused
-                    );
-                    let has_item = snapshot.current_item_id.is_some();
-                    let _ = title.set_text(label);
-                    let _ = previous.set_enabled(controllable);
-                    let _ = next.set_enabled(controllable);
-                    let _ = play_pause.set_enabled(has_item);
-                    let _ = play_pause.set_text(if snapshot.status == PlaybackStatus::Playing {
-                        "暂停"
-                    } else {
-                        "播放"
-                    });
+        .spawn(move || {
+            let mut last_menu = None;
+            let mut last_visible = None;
+            loop {
+                if matches!(
+                    command_receiver.try_recv(),
+                    Ok(TrayProjectionCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected)
+                ) {
+                    break;
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+                match projection.recv_timeout(Duration::from_millis(500)) {
+                    Ok(projection) => {
+                        let snapshot = projection.playback;
+                        let current = snapshot
+                            .queue
+                            .iter()
+                            .find(|item| Some(item.id) == snapshot.current_item_id);
+                        let label = current
+                            .map(|item| compact_menu_title(&item.display_name))
+                            .unwrap_or_else(|| "未在播放".to_owned());
+                        let controllable = matches!(
+                            snapshot.status,
+                            PlaybackStatus::Playing | PlaybackStatus::Paused
+                        );
+                        let has_item = snapshot.current_item_id.is_some();
+                        let menu = (
+                            label,
+                            controllable,
+                            has_item,
+                            snapshot.status == PlaybackStatus::Playing,
+                        );
+                        if last_menu.as_ref() != Some(&menu) {
+                            let update = || -> tauri::Result<()> {
+                                title.set_text(&menu.0)?;
+                                previous.set_enabled(controllable)?;
+                                next.set_enabled(controllable)?;
+                                play_pause.set_enabled(has_item)?;
+                                play_pause.set_text(if menu.3 { "暂停" } else { "播放" })
+                            };
+                            match update() {
+                                Ok(()) => last_menu = Some(menu),
+                                Err(error) => log::warn!("tray menu update failed: {error}"),
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                let visible = desktop_lyrics.snapshot().visible;
+                if last_visible != Some(visible) {
+                    match lyrics.set_checked(visible) {
+                        Ok(()) => last_visible = Some(visible),
+                        Err(error) => log::warn!("tray lyrics state update failed: {error}"),
+                    }
+                }
             }
-            let _ = lyrics.set_checked(desktop_lyrics.snapshot().visible);
         })?;
     Ok((commands, worker))
 }

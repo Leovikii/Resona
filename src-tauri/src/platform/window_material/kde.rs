@@ -31,7 +31,7 @@ use wayland_protocols_plasma::blur::client::{
 
 mod shadow;
 
-#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContentRect {
     pub x: i32,
@@ -354,20 +354,28 @@ fn start_session<R: Runtime>(
             size,
             ready: false,
             waiting: vec![sender],
-            notify: Box::new(move |material| {
-                // GTK owns surface commits; schedule a frame instead of committing
-                // its borrowed wl_surface while GDK may have pending buffer state.
-                if let Ok(window) = notify_window.gtk_window() {
-                    window.queue_draw();
-                }
-                if let Err(error) = notify_window.emit_to(
-                    notify_window.label(),
-                    "resona://window-material",
-                    material,
-                ) {
-                    log::warn!("material notification failed: {error}");
-                }
-            }),
+            notify: {
+                let last = Cell::new(None);
+                Box::new(move |material| {
+                    // GTK owns surface commits; schedule a frame instead of committing
+                    // its borrowed wl_surface while GDK may have pending buffer state.
+                    if let Ok(window) = notify_window.gtk_window() {
+                        window.queue_draw();
+                    }
+                    if last.get() == Some(material) {
+                        return;
+                    }
+                    if let Err(error) = notify_window.emit_to(
+                        notify_window.label(),
+                        "resona://window-material",
+                        material,
+                    ) {
+                        log::warn!("material notification failed: {error}");
+                    } else {
+                        last.set(Some(material));
+                    }
+                })
+            },
         },
     }));
     let label = window.label().to_owned();
@@ -400,13 +408,26 @@ fn initialize<R: Runtime>(
 ) -> Result<(), String> {
     start_session(window, sender, None)?;
     let native = window.gtk_window().map_err(|error| error.to_string())?;
+    // Session state is rebuilt on map. Signals live until the widget is destroyed.
+    const SIGNALS: &str = "resona-kde-material-signals";
+    // SAFETY: this private key stores only a bool on the GTK thread.
+    unsafe {
+        if native.data::<bool>(SIGNALS).is_some() {
+            return Ok(());
+        }
+        native.set_data(SIGNALS, true);
+    }
     let label = window.label().to_owned();
     let resized_label = label.clone();
     native.connect_size_allocate(move |_, rect| {
         SESSIONS.with(|sessions| {
             if let Some(session) = sessions.borrow().get(&resized_label) {
                 let mut session = session.borrow_mut();
-                session.state.size = (rect.width(), rect.height());
+                let size = (rect.width(), rect.height());
+                if session.state.size == size {
+                    return;
+                }
+                session.state.size = size;
                 let qh = session.queue.handle();
                 session.state.update(&qh);
             }
@@ -514,6 +535,9 @@ pub fn set_content_rect<R: Runtime>(
             SESSIONS.with(|sessions| {
                 if let Some(session) = sessions.borrow().get(&label) {
                     let mut session = session.borrow_mut();
+                    if session.state.content == rect {
+                        return;
+                    }
                     session.state.content = rect;
                     let qh = session.queue.handle();
                     session.state.update(&qh);

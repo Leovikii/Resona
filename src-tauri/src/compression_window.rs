@@ -128,18 +128,8 @@ fn restore_geometry<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>) {
     let Ok(scale) = window.scale_factor() else {
         return;
     };
-    if saved.geometry_version == 0 {
-        if !window_geometry::supports_absolute_position() {
-            // Legacy GTK dimensions include decorations and used physical-pixel clamps.
-            saved = default;
-        }
-        if saved.geometry_version == 0 {
-            let logical =
-                tauri::PhysicalSize::new(saved.width, saved.height).to_logical::<u32>(scale);
-            saved.width = logical.width;
-            saved.height = logical.height;
-        }
-        saved.geometry_version = 1;
+    if saved.geometry_version != 1 {
+        saved = default;
     }
     saved.width = saved.width.clamp(MIN_WIDTH, MAX_WIDTH);
     saved.height = saved.height.clamp(MIN_HEIGHT, MAX_HEIGHT);
@@ -182,16 +172,19 @@ fn constrain_geometry(
     scale: f64,
 ) -> Option<WindowGeometry> {
     let physical = LogicalSize::new(saved.width, saved.height).to_physical::<u32>(scale);
-    let area = work_areas
+    let mut areas = work_areas
         .iter()
-        .find(|area| {
-            saved.x < area.position.x + area.size.width as i32
-                && saved.x + physical.width as i32 > area.position.x
-                && saved.y < area.position.y + area.size.height as i32
-                && saved.y + physical.height as i32 > area.position.y
-        })
         .copied()
-        .or_else(|| work_areas.first().copied())?;
+        .filter(|area| area.size.width > 0 && area.size.height > 0);
+    let first = areas.clone().next()?;
+    let area = areas
+        .find(|area| {
+            saved.x < area.position.x.saturating_add_unsigned(area.size.width)
+                && saved.x.saturating_add_unsigned(physical.width) > area.position.x
+                && saved.y < area.position.y.saturating_add_unsigned(area.size.height)
+                && saved.y.saturating_add_unsigned(physical.height) > area.position.y
+        })
+        .unwrap_or(first);
     let logical_area = area.size.to_logical::<u32>(scale);
     let width = saved
         .width
@@ -204,11 +197,15 @@ fn constrain_geometry(
     let physical = LogicalSize::new(width, height).to_physical::<u32>(scale);
     let x = saved.x.clamp(
         area.position.x,
-        area.position.x + area.size.width as i32 - physical.width as i32,
+        area.position
+            .x
+            .saturating_add_unsigned(area.size.width.saturating_sub(physical.width)),
     );
     let y = saved.y.clamp(
         area.position.y,
-        area.position.y + area.size.height as i32 - physical.height as i32,
+        area.position
+            .y
+            .saturating_add_unsigned(area.size.height.saturating_sub(physical.height)),
     );
     Some(WindowGeometry {
         geometry_version: 1,
@@ -230,6 +227,27 @@ fn window_error(code: &str, error: impl std::fmt::Display) -> CompressionFailure
 mod tests {
     use super::*;
     use tauri::PhysicalSize;
+
+    #[test]
+    fn fractional_scale_skips_empty_areas_and_handles_rounding_up() {
+        let area = tauri::PhysicalRect {
+            position: PhysicalPosition::new(-1000, 0),
+            size: PhysicalSize::new(1000, 700),
+        };
+        let empty = tauri::PhysicalRect {
+            position: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(0, 0),
+        };
+        let saved = WindowGeometry {
+            geometry_version: 1,
+            x: 0,
+            y: 0,
+            width: MAX_WIDTH,
+            height: MAX_HEIGHT,
+        };
+        let restored = constrain_geometry(saved, &[&empty, &area], 1.5).unwrap();
+        assert_eq!((restored.x, restored.y), (-1000, 0));
+    }
 
     #[test]
     fn restored_geometry_is_constrained_to_a_visible_work_area() {

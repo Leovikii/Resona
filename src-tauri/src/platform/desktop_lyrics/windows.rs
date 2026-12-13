@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -954,8 +955,8 @@ enum NativeHelperCommand {
 
 struct NativeHelperData {
     commands: Sender<NativeHelperCommand>,
-    hovered: bool,
-    tracking_leave: bool,
+    hovered: Cell<bool>,
+    tracking_leave: Cell<bool>,
 }
 
 struct NativeUnlockHelper {
@@ -999,15 +1000,10 @@ impl NativeUnlockHelper {
                 )
             })?;
 
-        let data_slot = Arc::new(Mutex::new(Some(Box::new(NativeHelperData {
-            commands: commands.clone(),
-            hovered: false,
-            tracking_leave: false,
-        }))));
-        let data_for_main = Arc::clone(&data_slot);
+        let helper_commands = commands.clone();
         let (result_sender, result_receiver) = mpsc::sync_channel(1);
         if let Err(error) = app.run_on_main_thread(move || {
-            let result = create_native_helper_window(owner, &data_for_main);
+            let result = create_native_helper_window(owner, helper_commands);
             let _ = result_sender.send(result);
         }) {
             let _ = commands.send(NativeHelperCommand::Shutdown);
@@ -1111,15 +1107,15 @@ impl Drop for NativeUnlockHelper {
 
 fn create_native_helper_window(
     owner: isize,
-    data_slot: &Mutex<Option<Box<NativeHelperData>>>,
+    commands: Sender<NativeHelperCommand>,
 ) -> Result<isize, DesktopLyricsWindowFailure> {
     register_helper_class()?;
-    let data = data_slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-        .expect("native helper data");
-    let data = Box::into_raw(data);
+    // Creation is synchronous. The caller owns the data until WM_NCCREATE takes it.
+    let mut pending = Some(Rc::new(NativeHelperData {
+        commands,
+        hovered: Cell::new(false),
+        tracking_leave: Cell::new(false),
+    }));
     let instance = unsafe { GetModuleHandleW(None) }
         .map_err(|error| window_failure("desktop_lyrics_helper_module_handle_failed", error))?;
     let hwnd = unsafe {
@@ -1135,11 +1131,10 @@ fn create_native_helper_window(
             HWND(owner),
             None,
             instance,
-            Some(data.cast::<c_void>()),
+            Some(std::ptr::addr_of_mut!(pending).cast()),
         )
     };
     if hwnd.0 == 0 {
-        unsafe { drop(Box::from_raw(data)) };
         return Err(window_failure(
             "desktop_lyrics_helper_create_failed",
             WindowsError::from_win32(),
@@ -1191,25 +1186,42 @@ unsafe extern "system" fn helper_window_proc(
 ) -> LRESULT {
     if message == WM_NCCREATE {
         let create = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        let pending = &mut *create.lpCreateParams.cast::<Option<Rc<NativeHelperData>>>();
+        let Some(data) = pending.take() else {
+            return LRESULT(0);
+        };
+        let ptr = Rc::into_raw(data);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+            drop(Rc::from_raw(ptr));
+            return LRESULT(0);
+        }
+        return LRESULT(1);
     }
     let reference_data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NativeHelperData;
     if reference_data.is_null() {
         return DefWindowProcW(hwnd, message, wparam, lparam);
     }
-    let data = &mut *reference_data;
+    if message == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Rc::from_raw(reference_data));
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+    }
+    // Win32 calls can re-enter this procedure, including destruction.
+    Rc::increment_strong_count(reference_data);
+    let data = Rc::from_raw(reference_data);
     match message {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_SHOWWINDOW => {
             set_helper_alpha(hwnd, HELPER_IDLE_ALPHA);
-            data.hovered = false;
-            data.tracking_leave = false;
+            data.hovered.set(false);
+            data.tracking_leave.set(false);
             InvalidateRect(hwnd, None, false);
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_MOUSEMOVE => {
             set_helper_alpha(hwnd, HELPER_HOVER_ALPHA);
-            if !data.tracking_leave {
+            if !data.tracking_leave.get() {
                 let mut tracking = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -1217,7 +1229,7 @@ unsafe extern "system" fn helper_window_proc(
                     dwHoverTime: 0,
                 };
                 if TrackMouseEvent(&mut tracking).as_bool() {
-                    data.tracking_leave = true;
+                    data.tracking_leave.set(true);
                 } else {
                     log::warn!(
                         "lyrics helper mouse-leave tracking failed: {}",
@@ -1225,16 +1237,16 @@ unsafe extern "system" fn helper_window_proc(
                     );
                 }
             }
-            if !data.hovered {
-                data.hovered = true;
+            if !data.hovered.get() {
+                data.hovered.set(true);
                 InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             set_helper_alpha(hwnd, HELPER_IDLE_ALPHA);
-            data.hovered = false;
-            data.tracking_leave = false;
+            data.hovered.set(false);
+            data.tracking_leave.set(false);
             InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -1244,14 +1256,8 @@ unsafe extern "system" fn helper_window_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            paint_helper(hwnd, data.hovered);
+            paint_helper(hwnd, data.hovered.get());
             LRESULT(0)
-        }
-        WM_NCDESTROY => {
-            let result = DefWindowProcW(hwnd, message, wparam, lparam);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(reference_data));
-            result
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
@@ -1492,18 +1498,13 @@ mod tests {
             }
         }
         let (commands, receiver) = mpsc::channel();
-        let data = Mutex::new(Some(Box::new(NativeHelperData {
-            commands,
-            hovered: false,
-            tracking_leave: false,
-        })));
-        let helper = Helper(HWND(create_native_helper_window(0, &data).unwrap()));
+        let helper = Helper(HWND(create_native_helper_window(0, commands).unwrap()));
         let hwnd = helper.0;
         let assert_state = |hovered: bool, expected_alpha: u8| unsafe {
             let data = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const NativeHelperData);
-            assert_eq!(data.hovered, hovered);
+            assert_eq!(data.hovered.get(), hovered);
             if !hovered {
-                assert!(!data.tracking_leave);
+                assert!(!data.tracking_leave.get());
             }
             let mut alpha = 0;
             assert!(GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), None).as_bool());

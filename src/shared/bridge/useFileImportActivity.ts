@@ -18,8 +18,10 @@ export function useFileImportActivity() {
   const gate = useMemo(() => createImportGate(setPending), []);
   const refresh = useCallback(async () => {
     if (!isTauriRuntime()) return;
-    try { setRemote(await invokeTauri<ImportSnapshot>("get_file_import_state")); }
-    catch (error) { console.warn("Unable to read file task activity", error); }
+    try {
+      const next = await invokeTauri<ImportSnapshot>("get_file_import_state");
+      setRemote((current) => current.busy === next.busy && current.scanning === next.scanning ? current : next);
+    } catch (error) { console.warn("Unable to read file task activity", error); }
   }, []);
   useEffect(() => {
     if (!visible) return;
@@ -38,5 +40,6 @@ export function useFileImportActivity() {
     const timer = window.setTimeout(() => setShowStatus(true), 200);
     return () => window.clearTimeout(timer);
   }, [scanning]);
-  return { busy: pending || remote.busy, showStatus, run };
+  const busy = pending || remote.busy;
+  return useMemo(() => ({ busy, showStatus, run }), [busy, showStatus, run]);
 }

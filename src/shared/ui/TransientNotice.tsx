@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Notification, Progress, Transition } from "@mantine/core";
 
 export type TransientNoticeTone = "error" | "info" | "success" | "warning";
@@ -46,7 +46,10 @@ export function TransientNotice({
     return () => window.clearTimeout(timer);
   }, [autoClose, dismiss, notice?.id]);
 
-  const appearance = toneAppearance[notice?.tone ?? "info"];
+  const lastNotice = useRef(notice);
+  if (notice) lastNotice.current = notice;
+  const displayed = notice ?? lastNotice.current;
+  const appearance = toneAppearance[displayed?.tone ?? "info"];
   return (
     <Transition duration={160} mounted={Boolean(notice) && visible} transition="slide-left">
       {(transitionStyles) => (
@@ -61,8 +64,8 @@ export function TransientNotice({
           withBorder
           withCloseButton
         >
-          {notice?.message}
-          {notice?.progress !== undefined && <Progress aria-label={notice.message} mt={6} size="xs" value={notice.progress} />}
+          {displayed?.message}
+          {displayed?.progress !== undefined && <Progress aria-label={displayed.message} mt={6} size="xs" value={displayed.progress} />}
         </Notification>
       )}
     </Transition>

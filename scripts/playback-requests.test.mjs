@@ -40,3 +40,18 @@ for (const [file, name, stateKey, commandKey] of [
     assert.equal(render(args).refreshError ?? render(args).error ?? null, null);
   });
 }
+
+test("idle lyrics polls reuse snapshots without hiding document, line and error changes", () => {
+  assert.equal(mergeLyricsSnapshot(emptyLyricsSnapshot, { ...emptyLyricsSnapshot }), emptyLyricsSnapshot);
+  const poll = { ...emptyLyricsSnapshot, revision: 3, audioPath: "demo.wav", status: "ready", activeLineIndex: 0 };
+  const current = { ...poll, document: { lines: [{ text: "echo" }, { text: "echo" }] } };
+  assert.equal(mergeLyricsSnapshot(current, poll), current);
+  const next = mergeLyricsSnapshot(current, { ...poll, activeLineIndex: 1 });
+  assert.equal(next.document, current.document);
+  assert.equal(next.activeLineIndex, 1);
+  assert.equal(mergeLyricsSnapshot(current, { ...poll, revision: 4 }).document, null);
+  assert.equal(mergeLyricsSnapshot(current, { ...poll, audioPath: "new.wav" }).document, null);
+  const failed = { ...poll, status: "failed", error: { code: "read", message: "missing" } };
+  assert.equal(mergeLyricsSnapshot(failed, structuredClone(failed)), failed);
+  assert.notEqual(mergeLyricsSnapshot(failed, { ...failed, error: { ...failed.error, message: "busy" } }), failed);
+});

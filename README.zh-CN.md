@@ -1,13 +1,15 @@
 <p align="center">
-  <img src="assets/resona-resonance-wordmark.svg" width="420" alt="Resona">
+  <img src="assets/resona-icon.svg" width="88" alt="Resona">
 </p>
+
+<h1 align="center">Resona</h1>
 
 <p align="center">专注聆听的本地优先桌面音频播放器。</p>
 
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="https://github.com/Leovikii/Resona/releases">下载</a> ·
-  <a href="docs/README.md">项目文档</a>
+  <a href="docs/GUIDE.md">项目文档</a>
 </p>
 
 ## 特色
@@ -35,7 +37,7 @@ sudo pacman -U ./resona-0.3.0rc1-1-x86_64.pkg.tar.zst
 
 安装会注册 MP3/WAV/FLAC 的桌面“打开方式”。后续在应用内检查更新、下载验签并确认安装预览，经 Polkit 授权后由 Pacman 安装，成功后自动重启。卸载使用 `sudo pacman -R resona`，保留用户数据与音频。预览和正式版统一使用 `resona` 包名。测试环境如已安装旧包，先卸载再安装，不提供包名自动迁移。
 
-应用遵守系统签名策略，`.tauri.sig` 是 Tauri 签名，不是 OpenPGP 签名；需要图形 Polkit 授权代理。压缩继续使用系统 FFmpeg。当前桌面范围为 KDE Plasma，其他发行版、X11 和 ARM 暂不支持，详见 [Linux 指南](docs/LINUX.md)。
+应用遵守系统签名策略，`.tauri.sig` 是 Tauri 签名，不是 OpenPGP 签名；需要图形 Polkit 授权代理。压缩继续使用系统 FFmpeg。当前桌面范围为 KDE Plasma，其他发行版、X11 和 ARM 暂不支持，详见 [Linux 指南](docs/GUIDE.md#arch-linux--kde-wayland)。
 
 ## 开发
 
@@ -44,6 +46,6 @@ npm ci
 npm run tauri dev
 ```
 
-详见[开发准则](docs/DEVELOPMENT.md)。Resona 使用 [GPL-3.0-only](LICENSE) 许可证。
+详见[开发准则](docs/GUIDE.md)。Resona 使用 [GPL-3.0-only](LICENSE) 许可证。
 
-Arch Linux 的依赖与构建命令见 [Linux 指南](docs/LINUX.md)。
+Arch Linux 的依赖与构建命令见 [Linux 指南](docs/GUIDE.md#arch-linux--kde-wayland)。
