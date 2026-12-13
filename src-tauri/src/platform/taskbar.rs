@@ -10,7 +10,9 @@ mod windows_impl {
 
     use tauri::AppHandle;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        BOOL, E_INVALIDARG, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
     use windows::Win32::Graphics::Dwm::{
         DwmInvalidateIconicBitmaps, DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail,
         DwmSetWindowAttribute, DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP,
@@ -42,8 +44,29 @@ mod windows_impl {
     const PREVIOUS_BUTTON_ID: u32 = 4_001;
     const PLAY_BUTTON_ID: u32 = 4_002;
     const NEXT_BUTTON_ID: u32 = 4_003;
-    const ICONIC_BITMAP_SIZES: [u32; 20] = [
-        1, 16, 24, 32, 48, 64, 80, 96, 112, 120, 128, 144, 160, 176, 192, 224, 256, 320, 384, 512,
+    const DEFAULT_SIZE: u32 = 200;
+    const ICONIC_BITMAP_SIZES: [u32; 21] = [
+        1,
+        16,
+        24,
+        32,
+        48,
+        64,
+        80,
+        96,
+        112,
+        120,
+        128,
+        144,
+        160,
+        176,
+        192,
+        DEFAULT_SIZE,
+        224,
+        256,
+        320,
+        384,
+        512,
     ];
 
     #[derive(Clone)]
@@ -53,10 +76,11 @@ mod windows_impl {
         Next,
         RecreateButtons,
         Render(u32),
+        SubmissionFailed(PreviewRequest, windows::core::HRESULT),
         Shutdown,
     }
 
-    type TaskbarReady = Result<u32, String>;
+    type TaskbarReady = Result<(u32, Arc<IconicBitmap>), String>;
 
     pub struct TaskbarAdapter {
         app: AppHandle,
@@ -90,10 +114,14 @@ mod windows_impl {
                 .map_err(|error| format!("failed to start taskbar worker: {error}"))?;
 
             match ready_receiver.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(taskbar_created_message)) => {
-                    if let Err(error) =
-                        install_message_hook(app, hwnd, commands.clone(), taskbar_created_message)
-                    {
+                Ok(Ok((taskbar_created_message, initial))) => {
+                    if let Err(error) = install_message_hook(
+                        app,
+                        hwnd,
+                        commands.clone(),
+                        taskbar_created_message,
+                        initial,
+                    ) {
                         let _ = commands.send(TaskbarCommand::Shutdown);
                         let _ = worker.join();
                         return Err(error);
@@ -190,7 +218,17 @@ mod windows_impl {
             ));
             return;
         }
-        if ready_sender.send(Ok(taskbar_created_message)).is_err() {
+        let initial = match render(&placeholder, DEFAULT_SIZE) {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                let _ = ready_sender.send(Err(error));
+                return;
+            }
+        };
+        if ready_sender
+            .send(Ok((taskbar_created_message, initial)))
+            .is_err()
+        {
             return;
         }
 
@@ -220,24 +258,9 @@ mod windows_impl {
                     run_playback_command("play/pause", result);
                 }
                 Ok(TaskbarCommand::Next) => run_playback_command("next", engine.next()),
-                Ok(TaskbarCommand::Render(size)) => {
-                    let bitmap = create_contained_bitmap(&artwork, size, size);
-                    let mut guard = hook_state()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(state) = guard.as_mut().filter(|state| state.hwnd == hwnd.0) {
-                        state.pending.retain(|&requested| requested != size);
-                        match bitmap {
-                            Ok(handle) => {
-                                state.bitmaps.push(Arc::new(IconicBitmap { size, handle }));
-                                drop(guard);
-                                invalidate_artwork(hwnd);
-                            }
-                            Err(error) => log::warn!("taskbar bitmap failed: {error}"),
-                        }
-                    } else if let Ok(handle) = bitmap {
-                        unsafe { DeleteObject(handle) };
-                    }
+                Ok(TaskbarCommand::Render(size)) => finish_request(hwnd, &artwork, size),
+                Ok(TaskbarCommand::SubmissionFailed(request, code)) => {
+                    handle_rejection(hwnd, request, code)
                 }
                 Ok(TaskbarCommand::RecreateButtons) => {
                     buttons_registered = false;
@@ -250,15 +273,9 @@ mod windows_impl {
             if let Some(native) = projection.try_iter().last() {
                 let next_artwork = native.artwork.unwrap_or_else(|| Arc::clone(&placeholder));
                 if artwork.fingerprint != next_artwork.fingerprint {
-                    artwork = next_artwork;
-                    let mut guard = hook_state()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(state) = guard.as_mut().filter(|state| state.hwnd == hwnd.0) {
-                        let previous = std::mem::take(&mut state.bitmaps);
-                        drop(guard);
-                        drop(previous);
-                        invalidate_artwork(hwnd);
+                    match replace_artwork(hwnd, &next_artwork) {
+                        Ok(()) => artwork = next_artwork,
+                        Err(error) => log::warn!("Taskbar artwork replacement failed: {error}"),
                     }
                 }
                 latest_snapshot = Some(native.playback);
@@ -516,6 +533,7 @@ mod windows_impl {
     struct HookState {
         bitmaps: Vec<Arc<IconicBitmap>>,
         pending: Vec<u32>,
+        latest: [Option<PreviewRequest>; 2],
         hwnd: isize,
         commands: Sender<TaskbarCommand>,
         taskbar_created_message: u32,
@@ -542,10 +560,12 @@ mod windows_impl {
         hwnd: isize,
         commands: Sender<TaskbarCommand>,
         taskbar_created_message: u32,
+        initial: Arc<IconicBitmap>,
     ) -> Result<(), String> {
         let (sender, receiver) = mpsc::sync_channel(1);
         app.run_on_main_thread(move || {
-            let result = install_message_hook_on_main(hwnd, commands, taskbar_created_message);
+            let result =
+                install_message_hook_on_main(hwnd, commands, taskbar_created_message, initial);
             let _ = sender.send(result);
         })
         .map_err(|error| format!("failed to dispatch taskbar message hook: {error}"))?;
@@ -558,30 +578,16 @@ mod windows_impl {
         hwnd: isize,
         commands: Sender<TaskbarCommand>,
         taskbar_created_message: u32,
+        initial: Arc<IconicBitmap>,
     ) -> Result<(), String> {
-        let mut state = hook_state()
+        let state = hook_state()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.is_some() {
             return Err("taskbar message hook is already installed".to_owned());
         }
-        let enabled = BOOL(1);
-        unsafe {
-            DwmSetWindowAttribute(
-                HWND(hwnd),
-                DWMWA_FORCE_ICONIC_REPRESENTATION,
-                std::ptr::addr_of!(enabled).cast(),
-                std::mem::size_of::<BOOL>() as u32,
-            )
-            .map_err(|error| format!("failed to enable iconic representation: {error}"))?;
-            DwmSetWindowAttribute(
-                HWND(hwnd),
-                DWMWA_HAS_ICONIC_BITMAP,
-                std::ptr::addr_of!(enabled).cast(),
-                std::mem::size_of::<BOOL>() as u32,
-            )
-            .map_err(|error| format!("failed to enable iconic bitmap: {error}"))?;
-        }
+        drop(state);
+        // Install the responder before asking DWM to stop drawing native previews.
         if !unsafe { SetWindowSubclass(HWND(hwnd), Some(taskbar_window_proc), TASKBAR_SUBCLASS, 0) }
             .as_bool()
         {
@@ -590,13 +596,37 @@ mod windows_impl {
                 windows::core::Error::from_win32()
             ));
         }
+        let mut state = hook_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *state = Some(HookState {
             hwnd,
             commands,
             taskbar_created_message,
-            bitmaps: Vec::new(),
+            bitmaps: vec![initial],
+            latest: [None; 2],
             pending: Vec::new(),
         });
+        drop(state);
+        let set_attribute = |attribute, enabled: BOOL| unsafe {
+            DwmSetWindowAttribute(
+                HWND(hwnd),
+                attribute,
+                std::ptr::addr_of!(enabled).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        };
+        let result = set_attribute(DWMWA_FORCE_ICONIC_REPRESENTATION, BOOL(1)).and_then(|()| {
+            set_attribute(DWMWA_HAS_ICONIC_BITMAP, BOOL(1)).inspect_err(|_| {
+                if let Err(error) = set_attribute(DWMWA_FORCE_ICONIC_REPRESENTATION, BOOL(0)) {
+                    log::warn!("Failed to restore native taskbar preview: {error}");
+                }
+            })
+        });
+        if let Err(error) = result {
+            remove_message_hook_on_main(hwnd);
+            return Err(format!("failed to enable iconic taskbar preview: {error}"));
+        }
         Ok(())
     }
 
@@ -606,24 +636,28 @@ mod windows_impl {
         }
     }
 
+    fn remove_message_hook_on_main(hwnd: isize) {
+        let mut state = hook_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.as_ref().is_some_and(|hook| hook.hwnd == hwnd) {
+            state.take();
+            drop(state);
+            if !unsafe {
+                RemoveWindowSubclass(HWND(hwnd), Some(taskbar_window_proc), TASKBAR_SUBCLASS)
+            }
+            .as_bool()
+            {
+                log::warn!("Failed to remove taskbar message hook");
+            }
+        }
+    }
+
     fn uninstall_message_hook(app: &AppHandle, hwnd: isize) {
         let (sender, receiver) = mpsc::sync_channel(1);
         if app
             .run_on_main_thread(move || {
-                let mut state = hook_state()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.as_ref().is_some_and(|hook| hook.hwnd == hwnd) {
-                    state.take();
-                    drop(state);
-                    unsafe {
-                        RemoveWindowSubclass(
-                            HWND(hwnd),
-                            Some(taskbar_window_proc),
-                            TASKBAR_SUBCLASS,
-                        )
-                    };
-                }
+                remove_message_hook_on_main(hwnd);
                 let _ = sender.send(());
             })
             .is_ok()
@@ -651,7 +685,7 @@ mod windows_impl {
             drop(state);
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }
-        let (command, iconic_bitmap, live_preview, live_preview_origin, iconic_message) = {
+        let response = {
             let mut guard = hook_state()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -671,82 +705,191 @@ mod windows_impl {
             } else {
                 None
             };
-            if let Some(command) = command.as_ref() {
-                let _ = state.commands.send(command.clone());
+            if let Some(command) = command {
+                let _ = state.commands.send(command);
+                return LRESULT(0);
             }
             let request = if message == WM_DWMSENDICONICTHUMBNAIL {
                 let width = ((lparam.0 >> 16) & 0xffff) as u32;
                 let height = (lparam.0 & 0xffff) as u32;
-                Some((width.min(height).max(1), false, None))
+                Some(PreviewRequest::new(width, height, false))
             } else if message == WM_DWMSENDICONICLIVEPREVIEWBITMAP {
                 let mut client = RECT::default();
                 GetClientRect(hwnd, &mut client).as_bool().then(|| {
-                    let width = (client.right - client.left).max(1) as u32;
-                    let height = (client.bottom - client.top).max(1) as u32;
-                    let max_side = width.min(height).min(512);
-                    (max_side, true, Some((width, height)))
+                    PreviewRequest::new(
+                        (client.right - client.left).max(1) as u32,
+                        (client.bottom - client.top).max(1) as u32,
+                        true,
+                    )
                 })
             } else {
                 None
             };
-            let iconic_bitmap = request
-                .as_ref()
-                .and_then(|(max_side, _, _)| select_iconic_bitmap(state, *max_side));
-            let iconic_message = request.is_some();
-            let live_preview = request.as_ref().is_some_and(|(_, live, _)| *live);
-            let live_preview_origin = request
-                .as_ref()
-                .and_then(|(_, _, client)| *client)
-                .zip(iconic_bitmap.as_ref())
-                .map(|((width, height), bitmap)| POINT {
-                    x: ((width - bitmap.size) / 2) as i32,
-                    y: ((height - bitmap.size) / 2) as i32,
-                });
-            (
-                command.is_some(),
-                iconic_bitmap,
-                live_preview,
-                live_preview_origin,
-                iconic_message,
-            )
+            request.map(|request| (request, state.request(request), state.commands.clone()))
         };
-        if let Some(bitmap) = iconic_bitmap {
-            let result = unsafe {
-                if live_preview {
-                    DwmSetIconicLivePreviewBitmap(
-                        hwnd,
-                        bitmap.handle,
-                        live_preview_origin.as_ref().map(std::ptr::from_ref),
-                        0,
-                    )
-                } else {
-                    DwmSetIconicThumbnail(hwnd, bitmap.handle, 0)
+        if let Some((request, bitmap, commands)) = response {
+            if let Some(bitmap) = bitmap {
+                if let Err(error) = request.submit(hwnd, &bitmap) {
+                    // A smaller interim frame already has an exact render queued.
+                    if bitmap.size == request.size {
+                        let _ =
+                            commands.send(TaskbarCommand::SubmissionFailed(request, error.code()));
+                    }
                 }
-            };
-            if result.is_ok() {
-                return LRESULT(0);
             }
-        }
-        if iconic_message {
-            return LRESULT(0);
-        }
-        if command {
             return LRESULT(0);
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
     }
 
-    fn select_iconic_bitmap(state: &mut HookState, max_side: u32) -> Option<Arc<IconicBitmap>> {
-        let size = select_iconic_bitmap_size(&ICONIC_BITMAP_SIZES, max_side)?;
-        if let Some(bitmap) = state.bitmaps.iter().find(|bitmap| bitmap.size == size) {
-            return Some(Arc::clone(bitmap));
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PreviewRequest {
+        size: u32,
+        client: Option<(u32, u32)>,
+    }
+
+    impl PreviewRequest {
+        fn new(width: u32, height: u32, live: bool) -> Self {
+            Self {
+                size: select_iconic_bitmap_size(&ICONIC_BITMAP_SIZES, width.min(height))
+                    .unwrap_or(1),
+                client: live.then_some((width, height)),
+            }
         }
-        if !state.pending.contains(&size)
-            && state.commands.send(TaskbarCommand::Render(size)).is_ok()
-        {
-            state.pending.push(size);
+
+        fn submit(self, hwnd: HWND, bitmap: &IconicBitmap) -> windows::core::Result<()> {
+            unsafe {
+                if let Some((width, height)) = self.client {
+                    let origin = POINT {
+                        x: (width.saturating_sub(bitmap.size) / 2) as i32,
+                        y: (height.saturating_sub(bitmap.size) / 2) as i32,
+                    };
+                    DwmSetIconicLivePreviewBitmap(hwnd, bitmap.handle, Some(&origin), 0)
+                } else {
+                    DwmSetIconicThumbnail(hwnd, bitmap.handle, 0)
+                }
+            }
         }
-        None
+    }
+
+    impl HookState {
+        fn request(&mut self, request: PreviewRequest) -> Option<Arc<IconicBitmap>> {
+            self.latest[usize::from(request.client.is_some())] = Some(request);
+            let size = request.size;
+            let best = self
+                .bitmaps
+                .iter()
+                .filter(|bitmap| bitmap.size <= size)
+                .max_by_key(|bitmap| bitmap.size)
+                .cloned();
+            if !best.as_ref().is_some_and(|bitmap| bitmap.size == size)
+                && !self.pending.contains(&size)
+                && self.commands.send(TaskbarCommand::Render(size)).is_ok()
+            {
+                self.pending.push(size);
+            }
+            best
+        }
+
+        fn recipients(&self, size: u32) -> impl Iterator<Item = PreviewRequest> + '_ {
+            self.latest
+                .iter()
+                .flatten()
+                .copied()
+                .filter(move |r| r.size == size)
+        }
+    }
+
+    fn render(artwork: &Artwork, size: u32) -> Result<Arc<IconicBitmap>, String> {
+        let handle = create_contained_bitmap(artwork, size, size)?;
+        Ok(Arc::new(IconicBitmap { size, handle }))
+    }
+
+    fn finish_request(hwnd: HWND, artwork: &Artwork, size: u32) {
+        let rendered = render(artwork, size);
+        let mut guard = hook_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.as_mut().filter(|state| state.hwnd == hwnd.0) else {
+            return;
+        };
+        state.pending.retain(|&requested| requested != size);
+        let bitmap = match rendered {
+            Ok(bitmap) => bitmap,
+            Err(error) => {
+                drop(guard);
+                log::warn!("Taskbar bitmap failed: {error}");
+                return;
+            }
+        };
+        let recipients: Vec<_> = state.recipients(size).collect();
+        if !state.bitmaps.iter().any(|b| b.size == size) {
+            state.bitmaps.push(Arc::clone(&bitmap));
+        }
+        drop(guard);
+        // Invalidating alone need not cause a second request for an open popup.
+        for request in recipients {
+            if let Err(error) = request.submit(hwnd, &bitmap) {
+                handle_rejection(hwnd, request, error.code());
+            }
+        }
+    }
+
+    // DWM may already have a smaller thumbnail limit than the last message.
+    // Retry once, without shrinking a newer request or the independent live preview.
+    fn handle_rejection(hwnd: HWND, request: PreviewRequest, code: windows::core::HRESULT) {
+        const FALLBACK: u32 = 96;
+        if code == E_INVALIDARG && request.client.is_none() && request.size > FALLBACK {
+            let smaller = PreviewRequest::new(FALLBACK, FALLBACK, false);
+            let cached = {
+                let mut guard = hook_state()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(state) = guard
+                    .as_mut()
+                    .filter(|s| s.hwnd == hwnd.0 && s.latest[0] == Some(request))
+                else {
+                    return;
+                };
+                state.request(smaller)
+            };
+            log::debug!(
+                "Retrying {}px taskbar thumbnail at {FALLBACK}px",
+                request.size
+            );
+            if let Some(bitmap) = cached {
+                if let Err(error) = smaller.submit(hwnd, &bitmap) {
+                    log::warn!("DWM fallback failed: {error}");
+                }
+            }
+        } else {
+            log::warn!("DWM preview submission failed for {request:?}: {code:?}");
+        }
+    }
+
+    fn replace_artwork(hwnd: HWND, artwork: &Artwork) -> Result<(), String> {
+        let size = {
+            let guard = hook_state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(state) = guard.as_ref().filter(|state| state.hwnd == hwnd.0) else {
+                return Err("taskbar hook is not ready".into());
+            };
+            state.latest[0].map_or(DEFAULT_SIZE, |r| r.size)
+        };
+        // Keep serving the old cache until the new frame is ready.
+        let bitmap = render(artwork, size)?;
+        let mut guard = hook_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.as_mut().filter(|state| state.hwnd == hwnd.0) else {
+            return Ok(());
+        };
+        let previous = std::mem::replace(&mut state.bitmaps, vec![bitmap]);
+        drop(guard);
+        drop(previous);
+        invalidate_artwork(hwnd);
+        Ok(())
     }
 
     fn select_iconic_bitmap_size(available: &[u32], max_side: u32) -> Option<u32> {
@@ -874,6 +1017,46 @@ mod windows_impl {
         }
 
         #[test]
+        fn invalid_window_fails_before_enabling_iconic_previews() {
+            let (commands, _receiver) = mpsc::channel();
+            let artwork = load_placeholder(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let initial = render(&artwork, DEFAULT_SIZE).unwrap();
+            let error = install_message_hook_on_main(0, commands, 0, initial).unwrap_err();
+            assert!(error.contains("failed to subclass"));
+            assert!(hook_state().lock().unwrap().is_none());
+        }
+
+        #[test]
+        fn warm_preview_is_served_while_a_larger_bitmap_is_pending() {
+            let (commands, receiver) = mpsc::channel();
+            let artwork = load_placeholder(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let initial = render(&artwork, DEFAULT_SIZE).unwrap();
+            let mut state = HookState {
+                hwnd: 0,
+                commands,
+                taskbar_created_message: 0,
+                bitmaps: vec![Arc::clone(&initial)],
+                latest: [None; 2],
+                pending: vec![],
+            };
+            let hit = state.request(PreviewRequest::new(300, 200, false)).unwrap();
+            assert!(Arc::ptr_eq(&hit, &initial));
+            assert!(receiver.try_recv().is_err());
+            let larger = PreviewRequest::new(320, 400, false);
+            assert_eq!(state.request(larger).unwrap().size, DEFAULT_SIZE);
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(TaskbarCommand::Render(320))
+            ));
+            assert_eq!(state.recipients(320).next(), Some(larger));
+            assert!(state
+                .request(PreviewRequest::new(160, 100, false))
+                .is_none());
+            assert_eq!(state.recipients(320).count(), 0);
+            assert_eq!(state.latest[0].unwrap().size, 96);
+        }
+
+        #[test]
         fn iconic_requests_are_lazy_and_coalesced_per_size() {
             let (commands, receiver) = mpsc::channel();
             let mut state = HookState {
@@ -881,15 +1064,25 @@ mod windows_impl {
                 commands,
                 taskbar_created_message: 0,
                 bitmaps: vec![],
+                latest: [None; 2],
                 pending: vec![],
             };
-            assert!(select_iconic_bitmap(&mut state, 180).is_none());
-            assert!(select_iconic_bitmap(&mut state, 181).is_none());
+            assert!(state
+                .request(PreviewRequest::new(180, 180, false))
+                .is_none());
+            assert!(state.request(PreviewRequest::new(181, 181, true)).is_none());
             assert!(matches!(
                 receiver.try_recv(),
                 Ok(TaskbarCommand::Render(176))
             ));
             assert!(receiver.try_recv().is_err());
+            assert_eq!(state.recipients(176).count(), 2);
+            state.request(PreviewRequest::new(90, 90, false));
+            assert_eq!(state.recipients(176).count(), 1);
+            assert_eq!(
+                state.recipients(176).next().unwrap().client,
+                Some((181, 181))
+            );
         }
 
         #[test]

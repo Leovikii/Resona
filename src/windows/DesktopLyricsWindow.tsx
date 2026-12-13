@@ -210,32 +210,31 @@ export default function DesktopLyricsWindow() {
       style={style}
     >
       <div aria-hidden="true" className="desktop-lyrics-background" />
-      <Hint label={t("desktopLyrics.resizeLeft")}><button
+      <button
         aria-label={t("desktopLyrics.resizeLeft")}
         className="desktop-lyrics-resize-handle desktop-lyrics-resize-left"
         onPointerDown={startResizing("West")}
         type="button"
       >
         <GripVertical aria-hidden="true" size={14} />
-      </button></Hint>
-      <Hint label={t("desktopLyrics.resizeRight")}><button
+      </button>
+      <button
         aria-label={t("desktopLyrics.resizeRight")}
         className="desktop-lyrics-resize-handle desktop-lyrics-resize-right"
         onPointerDown={startResizing("East")}
         type="button"
       >
         <GripVertical aria-hidden="true" size={14} />
-      </button></Hint>
+      </button>
       <div className="desktop-lyrics-toolbar" onPointerDown={stopControlDrag}>
-        <Hint label={fileNameFromPath(playback.path)}><div className="desktop-lyrics-toolbar-title">
+        <div className="desktop-lyrics-toolbar-title">
           {fileNameFromPath(playback.path) || t("playback.noTrack")}
-        </div></Hint>
+        </div>
         <div className="desktop-lyrics-toolbar-group desktop-lyrics-toolbar-center">
           <DesktopLyricsButton
             ariaLabel={t("playback.previous")}
             disabled={!canSkip || desktopLyrics.busy}
             onClick={() => void runPlayback("previous_playback")}
-            title={t("playback.previous")}
           >
             <SkipBack size={15} />
           </DesktopLyricsButton>
@@ -247,7 +246,6 @@ export default function DesktopLyricsWindow() {
               else if (playback.status === "paused") void runPlayback("resume_playback");
               else if (currentId !== undefined) void runPlayback("play_queue_item", { id: currentId });
             }}
-            title={playLabel}
           >
             {playback.status === "playing" ? <Pause size={15} /> : <Play size={15} />}
           </DesktopLyricsButton>
@@ -255,13 +253,12 @@ export default function DesktopLyricsWindow() {
             ariaLabel={t("playback.next")}
             disabled={!canSkip || desktopLyrics.busy}
             onClick={() => void runPlayback("next_playback")}
-            title={t("playback.next")}
           >
             <SkipForward size={15} />
           </DesktopLyricsButton>
         </div>
         <div className="desktop-lyrics-toolbar-group desktop-lyrics-toolbar-right">
-          <DesktopLyricsButton ariaLabel={t("desktopLyrics.settings")} onClick={runSettings} title={t("desktopLyrics.settings")}>
+          <DesktopLyricsButton ariaLabel={t("desktopLyrics.settings")} onClick={runSettings}>
             <Settings size={15} />
           </DesktopLyricsButton>
           <DesktopLyricsButton
@@ -272,7 +269,6 @@ export default function DesktopLyricsWindow() {
                 ? "unlock_desktop_lyrics_window"
                 : "lock_desktop_lyrics_window",
             )}
-            title={desktopLyrics.snapshot.locked ? t("desktopLyrics.unlock") : t("desktopLyrics.lock")}
           >
             {desktopLyrics.snapshot.locked ? <Unlock size={15} /> : <Lock size={15} />}
           </DesktopLyricsButton>
@@ -282,7 +278,6 @@ export default function DesktopLyricsWindow() {
               setDesktopLyrics({ enabled: false });
               void desktopLyrics.run("hide_desktop_lyrics_window");
             }}
-            title={t("desktopLyrics.close")}
           >
             <X size={15} />
           </DesktopLyricsButton>
@@ -303,12 +298,12 @@ export default function DesktopLyricsWindow() {
           </span>
         </div>
         <div className="desktop-lyrics-current-slot">
-          <Hint label={display.current.trim()}><div
+          <div
             aria-live="polite"
             className="desktop-lyrics-current"
           >
             {display.current}
-          </div></Hint>
+          </div>
         </div>
         <div
           aria-hidden={layout.mode !== "single" || undefined}
@@ -372,16 +367,14 @@ function DesktopLyricsButton({
   children,
   disabled,
   onClick,
-  title,
 }: {
   ariaLabel: string;
   children: ReactNode;
   disabled?: boolean;
   onClick: () => void;
-  title: string;
 }) {
   return (
-    <Hint label={title}><button
+    <button
       aria-label={ariaLabel}
       className="desktop-lyrics-button resona-active"
       disabled={disabled}
@@ -389,7 +382,6 @@ function DesktopLyricsButton({
       type="button"
     >
       {children}
-    </button></Hint>
+    </button>
   );
 }
-import { Hint } from "../shared/ui/Hint";

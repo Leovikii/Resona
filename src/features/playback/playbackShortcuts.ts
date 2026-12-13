@@ -2,7 +2,13 @@ import type { PlaybackSnapshot } from "../../shared/model/playback";
 
 export type PlaybackControl = "toggle" | "seek_backward" | "seek_forward" | "volume_up" | "volume_down";
 
-export const interactiveSelector = 'input,textarea,select,button,a[href],summary,[contenteditable]:not([contenteditable="false"]),[role="slider"],[role="spinbutton"],[role="button"],[role="option"],[role="listbox"],[role="combobox"],[role="tab"],[role="menuitem"],[role="treeitem"],[role="checkbox"],[role="switch"],[role="radio"]';
+export const textInputSelector = [
+  'input:not([type])', 'input[type="text"]', 'input[type="search"]', 'input[type="email"]',
+  'input[type="password"]', 'input[type="tel"]', 'input[type="url"]', 'input[type="number"]',
+  'textarea', '[contenteditable]:not([contenteditable="false"])', '[role="spinbutton"]', '[role="textbox"]',
+].join(",");
+
+export const interactiveSelector = 'input,textarea,select,button,a[href],summary,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="slider"],[role="spinbutton"],[role="button"],[role="option"],[role="listbox"],[role="combobox"],[role="tab"],[role="menuitem"],[role="treeitem"],[role="checkbox"],[role="switch"],[role="radio"]';
 
 export function playbackControlForKey(event: Pick<KeyboardEvent, "key" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "isComposing" | "defaultPrevented" | "repeat">): PlaybackControl | null {
   if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return null;

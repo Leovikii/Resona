@@ -10,8 +10,14 @@
 
 - **当前版本**：`0.3.1` 开发中；已发布基线为 `0.3.0`（[Release v0.3.0](https://github.com/Leovikii/Resona/releases/tag/v0.3.0)，SHA `7a47d35`，说明见 [releases/0.3.0.md](releases/0.3.0.md)）。
 - **开发进度**：0.3.1 五个阶段均已实现，处于验收阶段（[发布说明草稿](releases/0.3.1.md)）。启动仅使用 Local 数据目录，支持新建数据库与 schema v7，旧库不再自动迁移。非 v1 窗口几何回退默认尺寸。
+- **实机复核修复**：启动样式外置至 `public/boot.css`，避免 Tauri 为内联样式添加 nonce 并阻止 Mantine 运行时主题。Mica 正文采用暗黑 18% 与亮白 72%。主窗方向键统一控制播放，文本编辑与模态窗口让行。桌面歌词保留无障碍标签，移除悬停提示。
+- **任务栏与播放器复核**：Windows 任务栏预热一张 200px 封面，切歌时先渲染再替换，缩略图和实时预览分别应答。系统拒绝较大缩略图时尝试 96px 回退。原生播放状态与后台元数据读取解耦。主窗消费方向键后释放非编辑控件焦点，无封面图等比铺满。真实 SMB 和任务栏悬停效果待验。
+- **外观与桌面歌词**：G7 取代 G2 的可选强调色，主色固定紫色，保留跟随系统、亮色、暗色。G8 将歌词字号、颜色、文字和背景透明度改为预设选单，默认 40 px、紫色、100%、20%。旧数值就近归档，非预设颜色回退紫色。
+- **控件材质**：G9 统一输入框、选择框、默认按钮和分段控件。Mica 使用中性半透明底，实色和 KDE Blur 使用实色控件。菜单、下拉面板、弹窗和提示框均用不透明主题底色、细边与柔和阴影。
 - **图标**：应用和音频文件图标导出时在临时目录等比放大，保留原始 SVG 比例。运行 `node scripts/generate-windows-shell-icons.mjs --check` 校验。Windows 单文件 EXE 缺少配套资源时从嵌入内容恢复默认封面和任务栏图标至应用缓存。
-- **验证基线**：Windows 前端 84 通过、4 项 Linux 专属跳过，Rust 常规测试 159 通过，11 项设备与 FFmpeg 集成测试、双屏歌词、三窗口 Release、格式、严格 Clippy 与工作流检查通过。隔离 Release 空闲 30 秒未产生新 React 提交。[d41b871 双平台 CI](https://github.com/Leovikii/Resona/actions/runs/49096029646) 已通过，最新检查见 [PR #28](https://github.com/Leovikii/Resona/pull/28/checks)，人工听感与桌面外壳验收见当前台账。
+- **收尾修复**：删除当前曲目后若下一首播放失败，保留队列变更并在快照中报告错误。停止时切换模式不预载。重新读取元数据时清除旧外置封面引用。Windows 先安装任务栏钩子再启用 DWM 预览。暗色下拉选项使用独立悬停底色和深色选中文字。
+- **Linux 验收**：仅要求 WSL 的平台与交付测试、GitHub Actions 的 Arch 容器验证。Linux 实机和 KDE Wayland 桌面测试均为可选，不作为发布门槛。
+- **验证基线**：Windows 前端 87 通过、4 项 Linux 专属跳过，WSL 14 通过，Rust 常规测试 166 通过，11 项设备与 FFmpeg 集成测试、双屏歌词、三窗口 Release、格式、严格 Clippy 与工作流检查通过。隔离 Release 空闲 30 秒未产生新 React 提交。[实机修复前的双平台 CI](https://github.com/Leovikii/Resona/actions/runs/49096634585) 已通过，最新检查见 [PR #28](https://github.com/Leovikii/Resona/pull/28/checks)，人工听感与桌面外壳验收见当前台账。
 - **开放已知问题**：
   - **多显示器与 DPI**：窗口几何按工作区归一化，仍需实机覆盖 100/125/150/200% 缩放、负坐标显示器、拔插副屏与最大化重启。
   - **Windows 文件选择对话框**：历史偶发阻塞、无稳定复现；保持单实例、正确 parent 与后台隔离。
@@ -47,7 +53,7 @@ Rust services (playback / playlists / media_import / metadata / lyrics /
 - **故障隔离**：元数据、歌词、SMTC/MPRIS、任务栏、托盘、更新或材质失败均不得阻断本地播放。
 
 ### 目录与所有权
-- `src/app/`（窗口壳与编排）、`src/windows/`（歌词/压缩窗口）、`src/features/`（领域 hook，禁止反向依赖 `app`）、`src/shared/`（`bridge`/`model`/`i18n`/`ui`/`utils`）。Mantine 仅在 `src/app` 与 `src/shared/ui` 直接导入，不建无行为包装层；悬浮提示统一用 `shared/ui/Hint`，设置页不设快捷键说明段。
+- `src/app/`（窗口壳与编排）、`src/windows/`（歌词/压缩窗口）、`src/features/`（领域 hook，禁止反向依赖 `app`）、`src/shared/`（`bridge`/`model`/`i18n`/`ui`/`utils`）。Mantine 仅在 `src/app` 与 `src/shared/ui` 直接导入，不建无行为包装层；桌面歌词不显示悬浮提示，其余悬浮提示统一用 `shared/ui/Hint`，设置页不设快捷键说明段。
 - `src-tauri/src/`：`lib.rs` / `commands.rs`、领域服务模块、`playback/`、`ffmpeg_dependency/`、`platform/`（隔离所有 Win32/COM/GTK/Wayland 细节）。
 - `packaging/arch/`、`scripts/`（构建/发布/前端测试）、`tests/`（fixture）、`docs/`、`.github/workflows/`。
 
@@ -71,7 +77,10 @@ cargo test --manifest-path src-tauri/Cargo.toml pinned_ffmpeg_test_tools_preserv
 ```
 本机缺 MSVC 时可核验 PR CI 产物 `windows-native-tests` 后运行 `pwsh scripts/test-windows-lyrics.ps1 -TestExecutable <path>`。
 
-### Arch Linux / KDE Wayland
+### Linux 验收与 Arch Linux / KDE Wayland 开发
+
+每次发布在 WSL 的仓库根目录运行 `npm run test:linux`，再核对目标提交的 GitHub PR CI 中 `Arch Linux validation`。Arch 容器负责前端、Rust、FFmpeg 和 Pacman 安装回归。Windows 检出时保留 Shell 脚本 LF 换行，便于 WSL 直接运行。下列原生开发和桌面诊断命令按需使用。
+
 支持 Arch 系 x86_64 / KDE Wayland（应用 ID `io.github.vki.resona`，统一包名 `resona`，无 AUR）；音频走 PipeWire/ALSA，压缩用系统 `/usr/bin/ffmpeg`。
 
 ```bash
@@ -82,9 +91,9 @@ cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked --features tauri/custom-protocol -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml --locked ffmpeg -- --ignored --test-threads=1
-python3 scripts/test-linux-desktop.py                       # 需先退出其他实例
+python3 scripts/test-linux-desktop.py                       # 可选桌面诊断，需先退出其他实例
 ```
-KDE 原生会话回归（`native_layer_surface_lifecycle` / `native_shadow_lifecycle` / `native_window_controls_and_geometry`）在独立 `XDG_DATA_HOME`/`XDG_CACHE_HOME`（保留 `XDG_CONFIG_HOME` 与字体）与 `GDK_BACKEND=wayland` 下加 `--features tauri/custom-protocol -- --ignored --nocapture --test-threads=1` 串行运行。
+可选的 KDE 原生会话回归（`native_layer_surface_lifecycle` / `native_shadow_lifecycle` / `native_window_controls_and_geometry`）在独立 `XDG_DATA_HOME`/`XDG_CACHE_HOME`（保留 `XDG_CONFIG_HOME` 与字体）与 `GDK_BACKEND=wayland` 下加 `--features tauri/custom-protocol -- --ignored --nocapture --test-threads=1` 串行运行。
 
 ### CI/CD 与质量门禁
 - **CI / CD**：PR 触发 `.github/workflows/pr-validation.yml`（Windows 全量 `npm test` + Rust；Arch 容器 `npm run test:linux` + Rust + FFmpeg + Pacman 安装回归），`PR validation` 通过方可合并；`main` push 触发 `.github/workflows/main-merge-delivery.yml` 构建、验签并发布。每版本仅一个 `v<version>` tag，发布说明在 `docs/releases/<version>.md`（极简英文 Markdown）。

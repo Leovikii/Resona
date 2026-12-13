@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::metadata::{Artwork, MetadataService};
+use crate::metadata::{Artwork, CachedTrackMetadata, MetadataService};
 use crate::playback::{PlaybackEngine, PlaybackSnapshot, RodioPlaybackEngine};
 
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
 
 enum ProjectionCommand {
+    MetadataReady,
     Shutdown,
 }
 
@@ -29,6 +30,66 @@ pub struct NativePlaybackSnapshot {
     pub album: Option<String>,
 }
 
+// Even a cache hit can stat an SMB path. Keep file I/O off the publisher and
+// allow a new track to bypass one stalled read. Never queue intermediate tracks.
+#[derive(Default)]
+struct ProjectedMetadata {
+    path: Option<String>,
+    generation: u64,
+    loaded: Option<CachedTrackMetadata>,
+    in_flight: Vec<(u64, Receiver<CachedTrackMetadata>)>,
+}
+
+impl ProjectedMetadata {
+    fn update(
+        &mut self,
+        path: Option<&str>,
+        wake: &Sender<ProjectionCommand>,
+        load: impl FnOnce(&str) -> CachedTrackMetadata + Send + 'static,
+    ) {
+        if self.path.as_deref() != path {
+            self.path = path.map(str::to_owned);
+            self.generation = self.generation.wrapping_add(1);
+            self.loaded = None;
+        }
+        self.in_flight.retain(|(generation, result)| {
+            match result.try_recv() {
+                Ok(metadata) => {
+                    if *generation == self.generation {
+                        self.loaded = Some(metadata);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    log::warn!("Native metadata worker disconnected")
+                }
+            }
+            false
+        });
+        let Some(path) = path else { return };
+        if self.loaded.is_some()
+            || self.in_flight.len() >= 2
+            || self.in_flight.iter().any(|(id, _)| *id == self.generation)
+        {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let path = path.to_owned();
+        let wake = wake.clone();
+        match thread::Builder::new()
+            .name("resona-native-metadata".into())
+            .spawn(move || {
+                // The projection may have shut down while a network read was pending.
+                if sender.send(load(&path)).is_ok() {
+                    let _ = wake.send(ProjectionCommand::MetadataReady);
+                }
+            }) {
+            Ok(_) => self.in_flight.push((self.generation, receiver)),
+            Err(error) => log::warn!("Unable to start native metadata worker: {error}"),
+        }
+    }
+}
+
 impl NativePlaybackProjection {
     pub fn start(
         engine: Arc<RodioPlaybackEngine>,
@@ -37,35 +98,31 @@ impl NativePlaybackProjection {
         let subscribers = Arc::new(Mutex::new(Vec::<Sender<NativePlaybackSnapshot>>::new()));
         let subscribers_for_worker = Arc::clone(&subscribers);
         let (commands, receiver) = mpsc::channel();
+        let wake = commands.clone();
         let worker = thread::Builder::new()
             .name("resona-native-playback-projection".to_owned())
             .spawn(move || {
-                let mut artwork_path = None;
-                let mut artwork = None;
-                let mut details = None;
+                let mut current = ProjectedMetadata::default();
                 loop {
                     match receiver.recv_timeout(PUBLISH_INTERVAL) {
                         Ok(ProjectionCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                             break
                         }
-                        Err(RecvTimeoutError::Timeout) => {}
+                        Ok(ProjectionCommand::MetadataReady) | Err(RecvTimeoutError::Timeout) => {}
                     }
                     let Ok(snapshot) = engine.snapshot() else {
                         continue;
                     };
-                    if snapshot.path != artwork_path {
-                        artwork_path.clone_from(&snapshot.path);
-                        let loaded = snapshot
-                            .path
-                            .as_deref()
-                            .map(|path| metadata.load(std::path::Path::new(path)));
-                        artwork = loaded.as_ref().and_then(|loaded| loaded.artwork.clone());
-                        details = loaded.map(|loaded| loaded.details);
-                    }
-                    let (title, artist, album) = projected_tags(&snapshot, details.as_ref());
+                    let service = Arc::clone(&metadata);
+                    current.update(snapshot.path.as_deref(), &wake, move |path| {
+                        service.load(std::path::Path::new(path))
+                    });
+                    let loaded = current.loaded.as_ref();
+                    let (title, artist, album) =
+                        projected_tags(&snapshot, loaded.map(|item| &item.details));
                     let projection = NativePlaybackSnapshot {
                         playback: snapshot,
-                        artwork: artwork.clone(),
+                        artwork: loaded.and_then(|item| item.artwork.clone()),
                         title,
                         artist,
                         album,
@@ -126,6 +183,59 @@ fn projected_tags(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stalled_load_does_not_block_new_track_or_overwrite_its_metadata() {
+        let (wake, ready) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut current = ProjectedMetadata::default();
+        let load = |path: &str| MetadataService::default().load(std::path::Path::new(path));
+        current.update(Some("slow.wav"), &wake, move |path| {
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            load(path)
+        });
+        assert!(current.loaded.is_none());
+        current.update(Some("fast.wav"), &wake, load);
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        current.update(Some("fast.wav"), &wake, load);
+        assert_eq!(current.loaded.as_ref().unwrap().details.path, "fast.wav");
+        release.send(()).unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        current.update(Some("fast.wav"), &wake, load);
+        assert!(current.in_flight.is_empty());
+        assert_eq!(current.loaded.as_ref().unwrap().details.path, "fast.wav");
+        current.update(None, &wake, load);
+        assert!(current.loaded.is_none());
+    }
+
+    #[test]
+    fn slow_reads_only_defer_the_latest_track() {
+        let (wake, ready) = mpsc::channel();
+        let mut current = ProjectedMetadata::default();
+        let mut releases = Vec::new();
+        for path in ["a.wav", "b.wav"] {
+            let (release, blocked) = mpsc::channel();
+            releases.push(release);
+            current.update(Some(path), &wake, move |path| {
+                blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                MetadataService::default().load(std::path::Path::new(path))
+            });
+        }
+        let load = |path: &str| MetadataService::default().load(std::path::Path::new(path));
+        for path in ["skip.wav", "latest.wav"] {
+            current.update(Some(path), &wake, load);
+            assert_eq!(current.in_flight.len(), 2);
+        }
+        for release in releases {
+            release.send(()).unwrap();
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        current.update(Some("latest.wav"), &wake, load);
+        assert!(current.loaded.is_none());
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        current.update(Some("latest.wav"), &wake, load);
+        assert_eq!(current.loaded.unwrap().details.path, "latest.wav");
+    }
+
     #[test]
     fn cue_tags_follow_the_current_logical_track() {
         let mut snapshot = PlaybackSnapshot {

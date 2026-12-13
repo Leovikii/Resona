@@ -195,6 +195,7 @@ impl MetadataService {
         }
         drop(cache);
 
+        revision.fallback_artwork = None;
         let metadata = read_uncached_track_metadata(self, path, Some(&mut revision));
         let mut cache = self
             .cache
@@ -687,6 +688,27 @@ mod tests {
             first.fingerprint,
             service.load(&audio).artwork.unwrap().fingerprint
         );
+    }
+
+    #[test]
+    fn failed_refresh_drops_previous_external_cover_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let audio = root.path().join("sample.wav");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/audio/wav_44100_16_stereo.wav"),
+            &audio,
+        )
+        .unwrap();
+        write_png(&root.path().join("cover.png"), 50, 50, 1);
+        let service = MetadataService::default();
+        assert!(service.load(&audio).artwork.is_some());
+        std::fs::write(&audio, b"invalid").unwrap();
+        assert!(service.load(&audio).artwork.is_none());
+        assert!(service.cache.lock().unwrap()[0]
+            .revision
+            .fallback_artwork
+            .is_none());
     }
 
     #[test]

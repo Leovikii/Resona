@@ -3,3 +3,6 @@
 
 # Signature verification requires the exact signed bytes on every platform.
 tests/fixtures/update/latest.json text eol=lf
+
+# Run the Linux launcher directly from Windows checkouts under WSL.
+*.sh text eol=lf

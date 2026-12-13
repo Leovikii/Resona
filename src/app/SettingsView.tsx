@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import type { ReactNode } from "react";
-import { ActionIcon, Button, ColorInput, Group, NumberInput, ScrollArea, SegmentedControl, Select, Slider, Switch, Text, Title, useMantineColorScheme } from "@mantine/core";
+import { ActionIcon, Button, ColorSwatch, Group, ScrollArea, SegmentedControl, Select, Switch, Text, Title, useMantineColorScheme } from "@mantine/core";
 import { Download, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { useApplicationLifetime } from "../features/window/useApplicationLifetime";
@@ -10,7 +10,14 @@ import type { PlaybackSnapshot } from "../shared/model/playback";
 import { invokeTauri, isTauriRuntime } from "../shared/bridge/tauri";
 import { Hint } from "../shared/ui/Hint";
 import { localizeFailure } from "../shared/i18n/playbackFailure";
-import { accentColors, type AccentColor, usePreferences } from "./preferences";
+import { usePreferences } from "./preferences";
+import { lyricsBackgroundOpacities, lyricsColors, lyricsFontSizes, lyricsTextOpacities } from "./preferenceValue";
+
+const fontOptions = lyricsFontSizes.map((size) => ({ value: String(size), label: `${size} px` }));
+const opacityOptions = {
+  textOpacity: lyricsTextOpacities,
+  backgroundOpacity: lyricsBackgroundOpacities,
+};
 
 export function SettingsView({ applicationLifetime, applicationUpdate, busy, desktopLyrics, layoutBusy, layoutMode, onOpenUpdate, onRefresh, onSetLayoutMode, onSelectOutput, output }: {
   applicationLifetime: ReturnType<typeof useApplicationLifetime>;
@@ -28,21 +35,12 @@ export function SettingsView({ applicationLifetime, applicationUpdate, busy, des
   const { t } = useTranslation();
   const { colorScheme, setColorScheme } = useMantineColorScheme({ keepTransitions: true });
   const {
-    accentColor,
     desktopLyrics: lyricsPreferences,
     locale,
-    setAccentColor,
     setDesktopLyrics,
     setLocale,
   } = usePreferences();
-  const [backgroundOpacity, setBackgroundOpacity] = useState(lyricsPreferences.backgroundOpacity);
-  const [textOpacity, setTextOpacity] = useState(lyricsPreferences.textOpacity);
-  const fontCancelled = useRef(false);
-  const [fontDraft, setFontDraft] = useState(String(lyricsPreferences.fontSize));
   const [aboutError, setAboutError] = useState<string | null>(null);
-  useEffect(() => setBackgroundOpacity(lyricsPreferences.backgroundOpacity), [lyricsPreferences.backgroundOpacity]);
-  useEffect(() => setTextOpacity(lyricsPreferences.textOpacity), [lyricsPreferences.textOpacity]);
-  useEffect(() => setFontDraft(String(lyricsPreferences.fontSize)), [lyricsPreferences.fontSize]);
   const openProjectPage = useCallback(async (page: "repository" | "releases") => {
     try {
       if (isTauriRuntime()) {
@@ -61,20 +59,15 @@ export function SettingsView({ applicationLifetime, applicationUpdate, busy, des
       setAboutError(String(error));
     }
   }, []);
-  const commitFontSize = useCallback(async (raw: string) => {
-    const parsed = Number(raw.trim() || NaN);
-    if (!Number.isFinite(parsed)) {
-      setFontDraft(String(lyricsPreferences.fontSize));
-      return;
-    }
-    const value = Math.round(Math.min(64, Math.max(16, parsed)));
-    setFontDraft(String(value));
+  const commitFontSize = async (raw: string | null) => {
+    if (!raw) return;
+    const value = Number(raw);
     if (desktopLyrics.snapshot.visible) {
       const fitted = await desktopLyrics.run("fit_desktop_lyrics_window", { fontSize: value });
       if (!fitted) return;
     }
     setDesktopLyrics({ fontSize: value });
-  }, [desktopLyrics, lyricsPreferences.fontSize, setDesktopLyrics]);
+  };
   const updateButtonLabel = !applicationUpdate.snapshot.supported
     ? t("settings.versionManual", { version: applicationUpdate.snapshot.currentVersion })
     : applicationUpdate.available
@@ -160,21 +153,6 @@ export function SettingsView({ applicationLifetime, applicationUpdate, busy, des
             value={colorScheme}
           />
         </SettingRow>
-        <SettingRow label={t("settings.accent")}>
-          <Group gap="xs">
-            {accentColors.map((color) => (
-              <button
-                aria-label={t(`settings.accentColors.${color}`)}
-                className="color-swatch"
-                data-active={accentColor === color || undefined}
-                key={color}
-                onClick={() => setAccentColor(color as AccentColor)}
-                style={{ backgroundColor: `var(--mantine-color-${color}-filled)` }}
-                type="button"
-              />
-            ))}
-          </Group>
-        </SettingRow>
         <SettingRow label={t("settings.language")}>
           <SegmentedControl
             data={[
@@ -227,78 +205,46 @@ export function SettingsView({ applicationLifetime, applicationUpdate, busy, des
         <Text className="settings-section-title" fw={650}>{t("desktopLyrics.title")}</Text>
         {!desktopLyrics.snapshot.supported && <Text c="dimmed" size="sm">{t("desktopLyrics.unavailable")}</Text>}
         {desktopLyrics.snapshot.supported && <>
-        <SettingRow className="font-size-setting" label={t("desktopLyrics.fontSize")}>
-          <NumberInput
-            allowDecimal={false}
-            allowNegative={false}
-            aria-label={t("desktopLyrics.fontSize")}
-            clampBehavior="none"
-            trimLeadingZeroesOnBlur={false}
-            className="desktop-lyrics-font-input"
-            hideControls
-            inputMode="numeric"
-            max={64}
-            min={16}
-            onBlur={() => {
-              if (!fontCancelled.current) void commitFontSize(fontDraft);
-              fontCancelled.current = false;
-            }}
-            onChange={(value) => setFontDraft(String(value))}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return;
-              if (event.key === "Enter") {
-                event.preventDefault();
-                event.currentTarget.blur();
-              } else if (event.key === "Escape") {
-                fontCancelled.current = true;
-                setFontDraft(String(lyricsPreferences.fontSize));
-                event.currentTarget.blur();
-              }
-            }}
-            onWheel={(event) => event.currentTarget.blur()}
-            suffix=" px"
-            value={fontDraft}
-          />
-        </SettingRow>
-        <SettingRow className="color-setting" label={t("desktopLyrics.color")}>
-          <ColorInput
-            aria-label={t("desktopLyrics.color")}
-            format="hex"
-            onChange={(value) => setDesktopLyrics({ color: value })}
-            value={lyricsPreferences.color}
-            w={130}
-          />
-        </SettingRow>
-        <SettingRow label={t("desktopLyrics.textOpacity")}>
-          <Slider
-            aria-label={t("desktopLyrics.textOpacity")}
-            className="lyrics-opacity-setting"
-            label={(value) => `${value}%`}
-            max={100}
-            min={10}
-            onChange={(value) => {
-              setTextOpacity(value);
-              setDesktopLyrics({ textOpacity: value });
-            }}
-            step={10}
-            value={textOpacity}
-          />
-        </SettingRow>
-        <SettingRow label={t("desktopLyrics.backgroundOpacity")}>
-          <Slider
-            aria-label={t("desktopLyrics.backgroundOpacity")}
-            className="lyrics-opacity-setting"
-            label={(value) => `${value}%`}
-            max={90}
-            min={0}
-            onChange={(value) => {
-              setBackgroundOpacity(value);
-              setDesktopLyrics({ backgroundOpacity: value });
-            }}
-            step={10}
-            value={backgroundOpacity}
-          />
-        </SettingRow>
+          <SettingRow className="lyrics-setting" label={t("desktopLyrics.fontSize")}>
+            <Select
+              allowDeselect={false}
+              aria-label={t("desktopLyrics.fontSize")}
+              data={fontOptions}
+              disabled={desktopLyrics.busy}
+              onChange={(value) => void commitFontSize(value)}
+              size="xs"
+              value={String(lyricsPreferences.fontSize)}
+            />
+          </SettingRow>
+          <SettingRow className="lyrics-setting" label={t("desktopLyrics.color")}>
+            <Select
+              allowDeselect={false}
+              aria-label={t("desktopLyrics.color")}
+              data={Object.entries(lyricsColors).map(([name, value]) => ({
+                value, label: t(`desktopLyrics.colors.${name}`),
+              }))}
+              leftSection={<ColorSwatch color={lyricsPreferences.color} size={14} />}
+              leftSectionPointerEvents="none"
+              onChange={(color) => { if (color) setDesktopLyrics({ color }); }}
+              renderOption={({ option }) => (
+                <Group gap="xs"><ColorSwatch color={option.value} size={14} />{option.label}</Group>
+              )}
+              size="xs"
+              value={lyricsPreferences.color}
+            />
+          </SettingRow>
+          {(["textOpacity", "backgroundOpacity"] as const).map((key) => (
+            <SettingRow className="lyrics-setting" key={key} label={t(`desktopLyrics.${key}`)}>
+              <Select
+                allowDeselect={false}
+                aria-label={t(`desktopLyrics.${key}`)}
+                data={opacityOptions[key].map((value) => ({ value: String(value), label: `${value}%` }))}
+                onChange={(value) => { if (value !== null) setDesktopLyrics({ [key]: Number(value) }); }}
+                size="xs"
+                value={String(lyricsPreferences[key])}
+              />
+            </SettingRow>
+          ))}
         </>}
         {desktopLyrics.error && (
           <Text c="red" size="xs">

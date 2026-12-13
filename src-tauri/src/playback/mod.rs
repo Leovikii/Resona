@@ -941,11 +941,21 @@ impl AudioActor {
                     self.snapshot.status,
                     PlaybackStatus::Playing | PlaybackStatus::Paused
                 ) {
-                    return self.start_from_index_at(
-                        next,
-                        0,
-                        self.snapshot.status == PlaybackStatus::Paused,
-                    );
+                    // The removal has committed. Report playback failure in the snapshot
+                    // so the playlist can commit the same edit.
+                    return self
+                        .start_from_index_at(
+                            next,
+                            0,
+                            self.snapshot.status == PlaybackStatus::Paused,
+                        )
+                        .or_else(|error| {
+                            self.snapshot.status = PlaybackStatus::Failed;
+                            self.snapshot.position_ms = 0;
+                            self.snapshot.error = Some(error.failure());
+                            self.sync_snapshot_queue();
+                            Ok(self.snapshot.clone())
+                        });
                 }
                 self.snapshot.position_ms = 0;
                 self.current_index = Some(next);
@@ -1255,7 +1265,8 @@ impl AudioActor {
     }
 
     fn preload_next(&mut self) -> Result<(), PlaybackError> {
-        if self.current_index.is_none()
+        if self.player.is_none()
+            || self.current_index.is_none()
             || self.source_signals.len() >= 2
             || matches!(
                 self.snapshot.playback_mode,
@@ -1722,6 +1733,54 @@ mod tests {
 
         assert!(control.cancel_if_queued());
         assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn removing_current_commits_queue_even_if_successor_fails() {
+        for status in [PlaybackStatus::Playing, PlaybackStatus::Paused] {
+            let mut actor = AudioActor::new();
+            actor
+                .replace_queue(vec![
+                    MediaSource::file("current.wav".into()),
+                    MediaSource::file(fixture_directory().join("missing-successor.wav")),
+                ])
+                .unwrap();
+            actor.current_index = Some(0);
+            actor.snapshot.status = status;
+            actor.sync_snapshot_queue();
+            let result = actor.remove_queue_items(vec![1]).unwrap();
+            assert_eq!(result.status, PlaybackStatus::Failed);
+            assert!(result.error.is_some());
+            assert_eq!(result.current_item_id, None);
+            assert_eq!(result.queue.len(), 1);
+            assert_eq!(result.queue[0].id, 2);
+            assert_eq!(result.queue[0].status, QueueItemStatus::Failed);
+            assert!(actor.remove_queue_items(vec![2]).unwrap().queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn stopped_mode_change_does_not_preload_or_open_output() {
+        let mut actor = AudioActor::new();
+        let valid = fixture_directory().join("wav_44100_16_stereo.wav");
+        actor
+            .restore_session(RestoredPlaybackSession {
+                paths: vec![valid.clone(), valid.clone()],
+                current_path: Some(valid),
+                position_ms: 120,
+                volume: 0.4,
+                playback_mode: PlaybackMode::RepeatOne,
+            })
+            .unwrap();
+        for mode in [PlaybackMode::Sequential, PlaybackMode::RepeatAll] {
+            let result = actor.set_playback_mode(mode).unwrap();
+            assert_eq!(result.status, PlaybackStatus::Stopped);
+            assert_eq!(result.playback_mode, mode);
+            assert_eq!(result.position_ms, 120);
+            assert_eq!(result.current_item_id, Some(1));
+            assert_eq!(result.output.status, output::OutputStatus::Closed);
+            assert!(actor.queue[1].duration_ms.is_none());
+        }
     }
 
     #[test]

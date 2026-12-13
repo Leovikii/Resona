@@ -1614,7 +1614,6 @@ function PlayerBar({ busy, canLocateCurrentTrack, compact, desktopLyrics, detail
         <img
           alt=""
           className="mini-artwork-image"
-          data-placeholder={!details?.artworkDataUrl || undefined}
           draggable={false}
           src={details?.artworkDataUrl ?? artworkPlaceholder}
         />
@@ -1867,7 +1866,7 @@ function VolumeButton({ busy, onChange, onChangeEnd, volume, feedback }: {
         onFocusCapture={() => setOpen(true)}
         onPointerDown={() => setOpen(true)}
         ref={volumeWheelRef}
-        role={manualOpen ? "dialog" : "group"}
+        role="group"
       >
         <Text className="player-volume-value" fw={650} size="xs">{Math.round(volume)}%</Text>
         <Slider
@@ -2093,7 +2092,6 @@ function FullPlayerView({ compact, cue, details, error, loading, lyrics, onClose
     <div className="full-player-artwork">
       <img
         alt=""
-        data-placeholder={!details?.artworkDataUrl || undefined}
         draggable={false}
         src={details?.artworkDataUrl ?? artworkPlaceholder}
       />

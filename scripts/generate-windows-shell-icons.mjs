@@ -2,14 +2,16 @@
 
 import {
   copyFileSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -60,6 +62,22 @@ if (sourceGeneration.status !== 0) {
   throw new Error("File icon SVG generation failed");
 }
 
+// Tauri emits ICNS entries in hash-map order. Stabilize their order without
+// changing the header, image data or masks.
+function canonicalIcns(bytes) {
+  if (bytes.toString("ascii", 0, 4) !== "icns" || bytes.readUInt32BE(4) !== bytes.length) {
+    throw new Error("Invalid ICNS header");
+  }
+  const entries = [];
+  for (let offset = 8; offset < bytes.length;) {
+    const size = bytes.readUInt32BE(offset + 4);
+    if (size < 8 || offset + size > bytes.length) throw new Error("Invalid ICNS entry");
+    entries.push(bytes.subarray(offset, offset + size));
+    offset += size;
+  }
+  return Buffer.concat([bytes.subarray(0, 8), ...entries.sort(Buffer.compare)]);
+}
+
 const generatedOutputs = [];
 for (const [sourcePath, outputs] of iconSets) {
   const staging = mkdtempSync(join(tmpdir(), "resona-icon-"));
@@ -85,14 +103,25 @@ for (const [sourcePath, outputs] of iconSets) {
     if (result.status !== 0) {
       throw new Error(`Tauri icon generation failed for ${sourcePath}`);
     }
+    if (sourcePath === "assets/resona-icon.svg") {
+      // Keep the other Tauri targets in sync with the same proportional R1 export.
+      for (const name of readdirSync(staging, { recursive: true })) {
+        if (/^(?:Square\d+x\d+Logo\.png|StoreLogo\.png|icon\.icns)$/.test(name)
+          || (/^(android|ios)[\\/]/.test(name) && name.endsWith(".png"))) {
+          outputs.push([name, name]);
+        }
+      }
+    }
     for (const [generatedName, outputName] of outputs) {
       const generated = join(staging, generatedName);
       const output = join(iconRoot, outputName);
+      if (generatedName === "icon.icns") writeFileSync(generated, canonicalIcns(readFileSync(generated)));
       if (checkOnly) {
         if (!readFileSync(generated).equals(readFileSync(output))) {
           throw new Error(`${outputName} is not reproducible from ${sourcePath}`);
         }
       } else {
+        mkdirSync(dirname(output), { recursive: true });
         copyFileSync(generated, output);
       }
       generatedOutputs.push(outputName);

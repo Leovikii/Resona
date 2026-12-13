@@ -192,3 +192,15 @@ test("publication uses one version tag and minimal notes, retries drafts and pre
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("boot styles stay external so Tauri does not restrict Mantine's runtime styles", () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.doesNotMatch(html, /<style\b/i);
+  assert.match(html, /<link[^>]*href="\/boot\.css"/);
+  const css = readFileSync(new URL("../public/boot.css", import.meta.url), "utf8");
+  assert.match(css, /desktop-lyrics/);
+  const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  const directives = config.app.security.csp.split(";").map((value) => value.trim());
+  assert.ok(directives.includes("style-src 'self' 'unsafe-inline'"));
+  assert.ok(directives.includes("script-src 'self'"));
+});
