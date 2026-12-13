@@ -1,6 +1,6 @@
 import { Hint } from "./Hint";
 import { Fragment, memo, useRef } from "react";
-import type { WheelEvent } from "react";
+import { useWheelHandler } from "./useWheelHandler";
 import { ActionIcon, ScrollArea, Tabs } from "@mantine/core";
 import { ArrowDown, ArrowUp, Eraser, ListX, Pencil, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -64,14 +64,14 @@ export const CompactTopNavigation = memo(function CompactTopNavigation({
     : selection.kind === "user"
       ? `user:${selection.playlistId}`
       : null;
-  const handlePlaylistWheel = (event: WheelEvent<HTMLDivElement>) => {
+  const playlistWheelRef = useWheelHandler((event) => {
     const viewport = playlistViewportRef.current;
     if (!viewport || viewport.scrollWidth <= viewport.clientWidth) return;
     const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
     if (delta === 0) return;
     event.preventDefault();
     viewport.scrollLeft += delta;
-  };
+  });
 
   return (
     <header className="compact-top-navigation">
@@ -82,7 +82,7 @@ export const CompactTopNavigation = memo(function CompactTopNavigation({
           data-playlist-drop-axis="horizontal"
           data-drop-kind="playlist-gap"
           data-position={playlists.length}
-          onWheel={handlePlaylistWheel}
+          ref={playlistWheelRef}
           offsetScrollbars="x"
           scrollbars="x"
           scrollbarSize={4}

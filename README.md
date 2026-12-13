@@ -1,6 +1,8 @@
 <p align="center">
-  <img src="assets/resona-resonance-wordmark.svg" width="420" alt="Resona">
+  <img src="assets/resona-icon.svg" width="88" alt="Resona">
 </p>
+
+<h1 align="center">Resona</h1>
 
 <p align="center">A local-first desktop audio player built for focused listening.</p>
 

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { errorMessage } from "../../shared/utils/format";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { invokeTauri, isTauriRuntime, listenTauri } from "../../shared/bridge/tauri";
 import {
@@ -127,7 +128,7 @@ export function useApplicationLifetime() {
     }
   }, []);
 
-  return {
+  return useMemo(() => ({
     closePromptOpen,
     dismissClosePrompt: () => { if (!pendingRef.current) setClosePromptOpen(false); },
     dismissExitConfirmation: () => { if (!pendingRef.current) setExitConfirmationOpen(false); },
@@ -138,12 +139,5 @@ export function useApplicationLifetime() {
     resolveClose,
     setCloseBehavior,
     snapshot,
-  };
-}
-
-function errorMessage(error: unknown) {
-  if (typeof error === "object" && error !== null && "message" in error) {
-    return String((error as { message: unknown }).message);
-  }
-  return String(error);
+  }), [closePromptOpen, error, pending, exitConfirmationOpen, confirmExit, resolveClose, setCloseBehavior, snapshot]);
 }

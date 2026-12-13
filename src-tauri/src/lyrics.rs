@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use encoding_rs::{GBK, UTF_16BE, UTF_16LE};
+#[cfg(test)]
+use encoding_rs::GBK;
 use lrc::Lyrics as ParsedLrc;
 use serde::Serialize;
 use subtp::srt::{SrtTimestamp, SubRip};
@@ -141,12 +142,20 @@ impl LyricsService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if cache.audio_path != audio_path {
-            cache.audio_path = audio_path.clone();
-            cache.revision = cache.revision.wrapping_add(1).max(1);
-            cache.loaded = audio_path
+            drop(cache);
+            let loaded = audio_path
                 .as_deref()
                 .map(load_for_audio)
                 .unwrap_or(LoadedLyrics::Idle);
+            cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.audio_path != audio_path {
+                cache.audio_path = audio_path;
+                cache.revision = cache.revision.wrapping_add(1).max(1);
+                cache.loaded = loaded;
+            }
         }
 
         let include_document = known_revision != Some(cache.revision);
@@ -274,24 +283,7 @@ fn read_document(path: &Path, format: LyricsFormat) -> Result<LyricsDocument, Ly
 }
 
 fn decode_text(bytes: &[u8]) -> Result<Cow<'_, str>, LyricsError> {
-    if let Some(bytes) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return std::str::from_utf8(bytes)
-            .map(Cow::Borrowed)
-            .map_err(|_| LyricsError::DecodeText);
-    }
-    if let Some(bytes) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let (text, had_errors) = UTF_16LE.decode_without_bom_handling(bytes);
-        return (!had_errors).then_some(text).ok_or(LyricsError::DecodeText);
-    }
-    if let Some(bytes) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let (text, had_errors) = UTF_16BE.decode_without_bom_handling(bytes);
-        return (!had_errors).then_some(text).ok_or(LyricsError::DecodeText);
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return Ok(Cow::Borrowed(text));
-    }
-    let (text, had_errors) = GBK.decode_without_bom_handling(bytes);
-    (!had_errors).then_some(text).ok_or(LyricsError::DecodeText)
+    crate::filesystem::decode_text(bytes).map_err(|_| LyricsError::DecodeText)
 }
 
 fn parse_lrc(text: &str) -> Result<LyricsDocument, LyricsError> {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { invokeTauri, isTauriRuntime, listenTauri } from "../../shared/bridge/tauri";
 import {
@@ -155,7 +155,7 @@ export function useApplicationUpdate() {
       } else if (snapshot.distribution === "pacman") {
         setSnapshot({ ...snapshot, stage: snapshot.stage.phase === "prepared"
           ? { phase: "complete", changes: [] }
-          : { phase: "prepared", changes: ["resona-preview-bin 0.3.0alpha3-1"] } });
+          : { phase: "prepared", changes: ["resona 0.3.1-1"] } });
       }
       return true;
     } catch (nextError) {
@@ -193,13 +193,14 @@ export function useApplicationUpdate() {
     try {
       if (isTauriRuntime()) await invokeTauri<void>("cancel_application_update");
     } catch (nextError) {
+      if (operationRef.current !== "cancelling") return;
       setError(normalizeFailure(nextError));
       operationRef.current = "installing";
       setStatus("installing");
     }
   }, []);
 
-  return {
+  return useMemo(() => ({
     available,
     cancel,
     check,
@@ -210,7 +211,7 @@ export function useApplicationUpdate() {
     setReceivePrereleaseUpdates,
     snapshot,
     status,
-  };
+  }), [available, cancel, check, checked, error, install, progress, setReceivePrereleaseUpdates, snapshot, status]);
 }
 
 function normalizeFailure(error: unknown): ApplicationUpdateFailure {

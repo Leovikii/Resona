@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::VecDeque;
+use super::ArtworkFileCache;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,6 @@ use crate::playback::{PlaybackEngine, PlaybackStatus, RodioPlaybackEngine};
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SEEK_STEP: Duration = Duration::from_secs(10);
 const TIMELINE_SYNC_INTERVAL_MS: u64 = 5_000;
-const MAX_RETAINED_ARTWORK_FILES: usize = 16;
 
 fn playback_sync_key(status: PlaybackStatus, position_ms: u64) -> (PlaybackStatus, u64) {
     let position_key = match status {
@@ -46,11 +45,6 @@ struct MediaSessionArtwork {
     cache_dir: PathBuf,
 }
 
-#[derive(Default)]
-struct ArtworkFileCache {
-    paths: VecDeque<PathBuf>,
-}
-
 #[derive(Eq, PartialEq)]
 struct MetadataSyncKey {
     path: String,
@@ -59,26 +53,6 @@ struct MetadataSyncKey {
     album: Option<String>,
     duration_ms: Option<u64>,
     artwork_fingerprint: Option<[u8; 32]>,
-}
-
-impl ArtworkFileCache {
-    fn remember(&mut self, path: PathBuf) {
-        self.paths.retain(|current| current != &path);
-        self.paths.push_back(path);
-        while self.paths.len() > MAX_RETAINED_ARTWORK_FILES {
-            let Some(expired) = self.paths.pop_front() else {
-                break;
-            };
-            if let Err(error) = std::fs::remove_file(&expired) {
-                if expired.exists() {
-                    eprintln!(
-                        "Windows SMTC artwork cache cleanup failed for {}: {error}",
-                        expired.display()
-                    );
-                }
-            }
-        }
-    }
 }
 
 impl MediaSessionAdapter {
@@ -156,6 +130,13 @@ fn run_session(
         )));
         return;
     }
+    struct RuntimeGuard;
+    impl Drop for RuntimeGuard {
+        fn drop(&mut self) {
+            unsafe { RoUninitialize() };
+        }
+    }
+    let _runtime = RuntimeGuard;
     let config = PlatformConfig {
         dbus_name: "io.github.vki.resona",
         display_name: "Resona",
@@ -165,7 +146,6 @@ fn run_session(
         Ok(controls) => controls,
         Err(error) => {
             let _ = ready_sender.send(Err(format!("failed to initialize Windows SMTC: {error}")));
-            unsafe { RoUninitialize() };
             return;
         }
     };
@@ -177,12 +157,10 @@ fn run_session(
         let _ = ready_sender.send(Err(format!(
             "failed to attach Windows SMTC events: {error}"
         )));
-        unsafe { RoUninitialize() };
         return;
     }
 
     if ready_sender.send(Ok(())).is_err() {
-        unsafe { RoUninitialize() };
         return;
     }
 
@@ -211,12 +189,12 @@ fn run_session(
     }
     drop(controls);
     clear_artwork_cache(&artwork.cache_dir);
-    unsafe { RoUninitialize() };
 }
 
 fn handle_event(engine: &RodioPlaybackEngine, event: MediaControlEvent) {
     let result = match event {
-        MediaControlEvent::Play | MediaControlEvent::Toggle => toggle_playback(engine),
+        MediaControlEvent::Play => play_or_toggle(engine, false),
+        MediaControlEvent::Toggle => play_or_toggle(engine, true),
         MediaControlEvent::Pause => engine.pause(),
         MediaControlEvent::Stop => engine.stop(),
         MediaControlEvent::Next => engine.next(),
@@ -237,12 +215,14 @@ fn handle_event(engine: &RodioPlaybackEngine, event: MediaControlEvent) {
     }
 }
 
-fn toggle_playback(
+fn play_or_toggle(
     engine: &RodioPlaybackEngine,
+    toggle: bool,
 ) -> Result<crate::playback::PlaybackSnapshot, crate::playback::PlaybackError> {
     let snapshot = engine.snapshot()?;
     match snapshot.status {
-        PlaybackStatus::Playing => engine.pause(),
+        PlaybackStatus::Playing if toggle => engine.pause(),
+        PlaybackStatus::Playing => Ok(snapshot),
         PlaybackStatus::Paused => engine.resume(),
         PlaybackStatus::Stopped => snapshot
             .current_item_id
@@ -389,20 +369,7 @@ fn materialize_artwork(
     artwork: &Artwork,
     retained: &mut ArtworkFileCache,
 ) -> Result<String, String> {
-    std::fs::create_dir_all(cache_dir).map_err(|error| error.to_string())?;
-    let path = cache_dir.join(format!("{}.png", artwork.fingerprint_hex()));
-    if !path.is_file() {
-        let temporary = cache_dir.join(format!(".{}.tmp", fastrand::u64(..)));
-        std::fs::write(&temporary, artwork.encoded.as_ref()).map_err(|error| error.to_string())?;
-        if let Err(error) = std::fs::rename(&temporary, &path) {
-            let _ = std::fs::remove_file(&temporary);
-            if !path.is_file() {
-                return Err(error.to_string());
-            }
-        }
-    }
-    retained.remember(path.clone());
-    file_url(&path)
+    file_url(&retained.materialize(cache_dir, artwork)?)
 }
 
 fn file_url(path: &Path) -> Result<String, String> {
@@ -427,7 +394,7 @@ fn clear_artwork_cache(cache_dir: &Path) {
         if !path.is_file() {
             continue;
         }
-        let _ = std::fs::remove_file(path);
+        super::remove_cached(&path);
     }
 }
 
@@ -449,6 +416,7 @@ fn current_track_title(snapshot: &crate::playback::PlaybackSnapshot) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_RETAINED_ARTWORK_FILES;
     use super::*;
 
     fn artwork(encoded: &[u8], fingerprint: u8) -> Artwork {
@@ -606,6 +574,9 @@ mod tests {
             )
             .expect("start playback");
         assert_eq!(playing.status, PlaybackStatus::Playing);
+
+        handle_event(&engine, MediaControlEvent::Play);
+        assert_eq!(engine.snapshot().unwrap().status, PlaybackStatus::Playing);
 
         handle_event(&engine, MediaControlEvent::Pause);
         assert_eq!(

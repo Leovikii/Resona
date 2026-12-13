@@ -92,6 +92,8 @@ pub struct CompressionScanWarning {
 #[serde(rename_all = "camelCase")]
 pub struct CompressionScanSnapshot {
     pub scan_id: u64,
+    #[serde(skip)]
+    cancel: Arc<AtomicBool>,
     pub status: String,
     pub input_roots: Vec<String>,
     pub scanned_entries: usize,
@@ -106,6 +108,7 @@ impl CompressionScanSnapshot {
     fn idle() -> Self {
         Self {
             scan_id: 0,
+            cancel: Arc::default(),
             status: "idle".to_owned(),
             input_roots: Vec::new(),
             scanned_entries: 0,
@@ -158,7 +161,6 @@ pub struct CompressionService {
     next_task_id: AtomicU64,
     next_scan_id: AtomicU64,
     cancel: Arc<AtomicBool>,
-    scan_cancel: Arc<AtomicBool>,
     discard_task_when_finished: AtomicBool,
     snapshot: Arc<Mutex<CompressionSnapshot>>,
     scan_snapshot: Arc<Mutex<CompressionScanSnapshot>>,
@@ -181,7 +183,6 @@ impl Default for CompressionService {
             next_task_id: AtomicU64::new(1),
             next_scan_id: AtomicU64::new(1),
             cancel: Arc::new(AtomicBool::new(false)),
-            scan_cancel: Arc::new(AtomicBool::new(false)),
             discard_task_when_finished: AtomicBool::new(false),
             snapshot: Arc::new(Mutex::new(CompressionSnapshot::idle())),
             scan_snapshot: Arc::new(Mutex::new(CompressionScanSnapshot::idle())),
@@ -403,7 +404,6 @@ impl CompressionService {
     }
 
     pub fn discard_scan_inputs(&self) -> CompressionScanSnapshot {
-        self.scan_cancel.store(true, Ordering::Release);
         let mut workspace = self
             .scan_workspace
             .lock()
@@ -413,17 +413,18 @@ impl CompressionService {
             .scan_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot.cancel.store(true, Ordering::Release);
         *snapshot = CompressionScanSnapshot::idle();
         snapshot.clone()
     }
 
     pub fn cancel_scan(&self) -> CompressionScanSnapshot {
-        self.scan_cancel.store(true, Ordering::Release);
         let mut snapshot = self
             .scan_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if snapshot.status == "scanning" {
+            snapshot.cancel.store(true, Ordering::Release);
             snapshot.status = "cancelling".to_owned();
         }
         snapshot.clone()
@@ -478,9 +479,10 @@ impl CompressionService {
             return Ok(snapshot.clone());
         }
         let scan_id = self.next_scan_id.fetch_add(1, Ordering::Relaxed);
-        self.scan_cancel.store(false, Ordering::Release);
+        let cancel = Arc::new(AtomicBool::new(false));
         let initial = CompressionScanSnapshot {
             scan_id,
+            cancel: Arc::clone(&cancel),
             status: "scanning".to_owned(),
             input_roots: workspace
                 .roots
@@ -496,12 +498,18 @@ impl CompressionService {
         let service = Arc::clone(self);
         if let Err(error) = thread::Builder::new()
             .name("resona-compression-scan".to_owned())
-            .spawn(move || service.run_scan(scan_id, workspace))
+            .spawn(move || service.run_scan(scan_id, workspace, cancel))
         {
             let mut snapshot = self
                 .scan_snapshot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if snapshot.scan_id != scan_id {
+                return Err(CompressionFailure::new(
+                    "scan_task_failed",
+                    error.to_string(),
+                ));
+            }
             snapshot.status = "failed".to_owned();
             snapshot.warnings.push(CompressionScanWarning {
                 path: String::new(),
@@ -516,13 +524,17 @@ impl CompressionService {
         Ok(initial)
     }
 
-    fn run_scan(&self, scan_id: u64, workspace: ScanWorkspace) {
-        let result = scan_workspace(&workspace, &self.scan_cancel, &self.scan_snapshot);
+    fn run_scan(&self, scan_id: u64, workspace: ScanWorkspace, cancel: Arc<AtomicBool>) {
+        let result = scan_workspace(&workspace, &cancel, &self.scan_snapshot);
         let mut snapshot = self
             .scan_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if snapshot.scan_id != scan_id {
+            return;
+        }
+        if cancel.load(Ordering::Acquire) {
+            snapshot.status = "cancelled".to_owned();
             return;
         }
         match result {
@@ -547,12 +559,12 @@ impl CompressionService {
     }
 
     pub fn cancel(&self) -> CompressionSnapshot {
-        self.cancel.store(true, Ordering::Release);
         let mut state = self
             .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.status == "running" {
+            self.cancel.store(true, Ordering::Release);
             state.status = "cancelling".to_owned();
         }
         state.clone()
@@ -586,7 +598,7 @@ impl CompressionService {
                 "bundled FFmpeg is unavailable",
             ));
         }
-        let mut state = self
+        let state = self
             .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -600,6 +612,8 @@ impl CompressionService {
             return Err(CompressionFailure::new("compression_batch_finished", "this batch has ended; add or remove inputs, or clear the workspace before starting another batch"));
         }
         self.ensure_scan_idle()?;
+        drop(state);
+        let paths = validated_batch_paths(paths)?;
         let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
         let items = paths
             .iter()
@@ -614,6 +628,10 @@ impl CompressionService {
                 output_bytes: 0,
             })
             .collect::<Vec<_>>();
+        let mut state = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *state = CompressionSnapshot {
             task_id,
             status: "running".to_owned(),
@@ -622,8 +640,8 @@ impl CompressionService {
             items,
         };
         let initial = state.clone();
-        drop(state);
         self.cancel.store(false, Ordering::Release);
+        drop(state);
         let service = Arc::clone(self);
         if let Err(error) = thread::Builder::new()
             .name("resona-compression".to_owned())
@@ -1034,6 +1052,46 @@ struct ValidatedCandidate {
     issue_code: Option<String>,
 }
 
+fn validated_batch_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, CompressionFailure> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for path in paths {
+        let invalid =
+            |message: String| CompressionFailure::new("compression_input_unavailable", message);
+        if !has_wav_extension(&path) {
+            return Err(invalid("Only WAV inputs are supported".into()));
+        }
+        for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let metadata =
+                fs::symlink_metadata(component).map_err(|error| invalid(error.to_string()))?;
+            if is_link_like(&metadata) || (component == path && !metadata.is_file()) {
+                return Err(invalid(format!(
+                    "Not a regular unlinked WAV: {}",
+                    path.display()
+                )));
+            }
+        }
+        let normalized = fs::canonicalize(path).map_err(|error| invalid(error.to_string()))?;
+        if seen.insert(path_sort_key(&normalized)) {
+            unique.push(normalized);
+        }
+    }
+    Ok(unique)
+}
+
+fn scan_progress<'a>(
+    progress: &'a Mutex<CompressionScanSnapshot>,
+    cancel: &AtomicBool,
+) -> Result<MutexGuard<'a, CompressionScanSnapshot>, ScanInterrupted> {
+    let snapshot = progress
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !std::ptr::eq(snapshot.cancel.as_ref(), cancel) || cancel.load(Ordering::Acquire) {
+        return Err(ScanInterrupted);
+    }
+    Ok(snapshot)
+}
+
 fn scan_workspace(
     workspace: &ScanWorkspace,
     cancel: &AtomicBool,
@@ -1058,9 +1116,7 @@ fn scan_workspace(
     }
     candidates.sort_by_key(|candidate| path_sort_key(&candidate.path));
     {
-        let mut snapshot = progress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut snapshot = scan_progress(progress, cancel)?;
         snapshot.scanned_entries = scanned_entries;
         snapshot.candidate_files = candidates.len();
     }
@@ -1109,87 +1165,79 @@ fn discover_scan_candidates(
     scanned_entries: &mut usize,
     progress: &Arc<Mutex<CompressionScanSnapshot>>,
 ) -> Result<(), ScanInterrupted> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(ScanInterrupted);
-    }
-    if exclusions
-        .iter()
-        .any(|excluded| path == excluded || path.starts_with(excluded))
-    {
-        return Ok(());
-    }
-    *scanned_entries += 1;
-    if (*scanned_entries).is_multiple_of(32) {
-        let mut snapshot = progress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot.scanned_entries = *scanned_entries;
-        snapshot.candidate_files = candidates.len();
-    }
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            warnings.push(scan_warning(path, "path_unavailable", error));
-            return Ok(());
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(entry_path) = stack.pop() {
+        let path = entry_path.as_path();
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanInterrupted);
         }
-    };
-    if is_link_like(&metadata) {
-        warnings.push(CompressionScanWarning {
-            path: path.to_string_lossy().into_owned(),
-            code: "linked_path_skipped".to_owned(),
-            message: "linked or reparse-point paths are not followed".to_owned(),
-        });
-        return Ok(());
-    }
-    if metadata.is_file() {
-        if has_wav_extension(path) {
-            let normalized = normalize_scan_path(path.to_path_buf());
-            if seen.insert(normalized.clone()) {
-                candidates.push(ScanCandidate {
-                    path: normalized,
-                    root: root.to_path_buf(),
-                });
+        if exclusions
+            .iter()
+            .any(|excluded| path == excluded || path.starts_with(excluded))
+        {
+            continue;
+        }
+        *scanned_entries += 1;
+        if (*scanned_entries).is_multiple_of(32) {
+            let mut snapshot = scan_progress(progress, cancel)?;
+            snapshot.scanned_entries = *scanned_entries;
+            snapshot.candidate_files = candidates.len();
+        }
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                warnings.push(scan_warning(path, "path_unavailable", error));
+                continue;
             }
-        } else if path == root {
+        };
+        if is_link_like(&metadata) {
             warnings.push(CompressionScanWarning {
                 path: path.to_string_lossy().into_owned(),
-                code: "unsupported_input".to_owned(),
-                message: "only PCM WAV input is supported".to_owned(),
+                code: "linked_path_skipped".to_owned(),
+                message: "linked or reparse-point paths are not followed".to_owned(),
             });
+            continue;
         }
-        return Ok(());
-    }
-    if !metadata.is_dir() {
-        return Ok(());
-    }
-    let entries = match crate::platform::file_access::read_directory(path) {
-        Ok(entries) => entries,
-        Err(error) => {
-            warnings.push(scan_warning(path, "directory_unreadable", error));
-            return Ok(());
+        if metadata.is_file() {
+            if has_wav_extension(path) {
+                let normalized = normalize_scan_path(path.to_path_buf());
+                if seen.insert(normalized.clone()) {
+                    candidates.push(ScanCandidate {
+                        path: normalized,
+                        root: root.to_path_buf(),
+                    });
+                }
+            } else if path == root {
+                warnings.push(CompressionScanWarning {
+                    path: path.to_string_lossy().into_owned(),
+                    code: "unsupported_input".to_owned(),
+                    message: "only PCM WAV input is supported".to_owned(),
+                });
+            }
+            continue;
         }
-    };
-    let mut collected = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(entry) => collected.push(entry),
-            Err(error) => warnings.push(scan_warning(path, "directory_entry_unreadable", error)),
+        if !metadata.is_dir() {
+            continue;
         }
-    }
-    let mut entries = collected;
-    entries.sort_by_key(|entry| path_sort_key(entry));
-    for entry in entries {
-        discover_scan_candidates(
-            root,
-            &entry,
-            exclusions,
-            cancel,
-            candidates,
-            seen,
-            warnings,
-            scanned_entries,
-            progress,
-        )?;
+        let entries = match crate::platform::file_access::read_directory(path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                warnings.push(scan_warning(path, "directory_unreadable", error));
+                continue;
+            }
+        };
+        let mut collected = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => collected.push(entry),
+                Err(error) => {
+                    warnings.push(scan_warning(path, "directory_entry_unreadable", error))
+                }
+            }
+        }
+        let mut entries = collected;
+        entries.sort_by_key(|entry| path_sort_key(entry));
+        stack.extend(entries.into_iter().rev());
     }
     Ok(())
 }
@@ -1205,10 +1253,7 @@ fn validate_scan_candidates(
             return Err(ScanInterrupted);
         }
         results.push(validate_wav_header(&candidate.path));
-        progress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .validated_files = index + 1;
+        scan_progress(progress, cancel)?.validated_files = index + 1;
     }
     Ok(results)
 }
@@ -1894,13 +1939,15 @@ mod tests {
             ..CompressionScanSnapshot::idle()
         };
 
+        let previous = service.scan_snapshot();
         let snapshot = service.discard_scan_inputs();
 
         assert_eq!(snapshot.scan_id, 0);
         assert_eq!(snapshot.status, "idle");
         assert!(snapshot.input_roots.is_empty());
         assert!(snapshot.roots.is_empty());
-        assert!(service.scan_cancel.load(Ordering::Acquire));
+        assert!(previous.cancel.load(Ordering::Acquire));
+        assert!(scan_progress(&service.scan_snapshot, &previous.cancel).is_err());
         assert!(service
             .scan_workspace
             .lock()
@@ -2238,14 +2285,26 @@ mod tests {
     }
 
     #[test]
+    fn batch_validation_deduplicates_and_rejects_non_wavs() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("track.wav");
+        fs::write(&path, []).unwrap();
+        let paths =
+            validated_batch_paths(vec![path.clone(), root.path().join("./track.wav")]).unwrap();
+        assert_eq!(paths, vec![fs::canonicalize(path).unwrap()]);
+        assert!(validated_batch_paths(vec![root.path().join("track.mp3")]).is_err());
+    }
+
+    #[test]
     fn cancelled_scan_preserves_a_recoverable_snapshot() {
         let service = CompressionService::default();
         let workspace = ScanWorkspace {
             roots: vec![fixture_directory()],
             exclusions: Vec::new(),
         };
-        service.scan_cancel.store(true, Ordering::Release);
-        let result = scan_workspace(&workspace, &service.scan_cancel, &service.scan_snapshot);
+        let cancel = service.scan_snapshot().cancel;
+        cancel.store(true, Ordering::Release);
+        let result = scan_workspace(&workspace, &cancel, &service.scan_snapshot);
         assert!(matches!(result, Err(ScanInterrupted)));
         assert_eq!(service.scan_snapshot().status, "idle");
     }
@@ -2302,6 +2361,7 @@ mod tests {
             fs::remove_dir_all(directory).expect("remove unsupported link test directory");
             return;
         }
+        assert!(validated_batch_paths(vec![linked.join("linked.wav")]).is_err());
         service
             .add_scan_inputs(vec![linked])
             .expect("scan linked directory");

@@ -41,6 +41,7 @@ export function useLibrary(imports: FileImportActivity) {
   const itemRequestRef = useRef(0);
   const refreshRequestRef = useRef(0);
   const [loading, setLoading] = useState(false);
+  const [mutations, setMutations] = useState(0);
   const [itemsLoading, setItemsLoading] = useState(false);
   const [rejectedPaths, setRejectedPaths] = useState<RejectedPath[]>([]);
   const errorSequenceRef = useRef(0);
@@ -55,6 +56,7 @@ export function useLibrary(imports: FileImportActivity) {
   const acceptItems = useCallback((playlistId: number, items: PlaylistItem[]) => {
     if (selectionRef.current !== playlistId) return;
     itemRequestRef.current += 1;
+    setItemsLoading(false);
     setSelectedItems(items);
   }, []);
   const reportError = useCallback((cause: unknown) => {
@@ -285,7 +287,7 @@ export function useLibrary(imports: FileImportActivity) {
   ) => imports.run(async () => {
     if (paths.length === 0) return null;
     setRejectedPaths([]);
-    setItemsLoading(true);
+    setMutations((count) => count + 1);
     try {
       let result: PlaylistMutationResult;
       if (preview) {
@@ -320,7 +322,7 @@ export function useLibrary(imports: FileImportActivity) {
       await reportMutationError(cause);
       return null;
     } finally {
-      if (selectionRef.current === playlistId) setItemsLoading(false);
+      setMutations((count) => count - 1);
     }
   }), [acceptItems, imports.run, playlists, preview, previewItemsByPlaylist, refresh, reportMutationError]);
 
@@ -342,37 +344,9 @@ export function useLibrary(imports: FileImportActivity) {
     } catch (cause) { await reportMutationError(cause); return null; }
   }, [addItems, preview, reportMutationError]);
 
-  const removeItem = useCallback(async (playlistId: number, itemId: number) => {
-    setItemsLoading(true);
-    try {
-      if (preview) {
-        const items = (previewItemsByPlaylist[playlistId] ?? [])
-          .filter((candidate) => candidate.id !== itemId)
-          .map((candidate, position) => ({ ...candidate, position }));
-        setPreviewItemsByPlaylist((current) => ({ ...current, [playlistId]: items }));
-        acceptItems(playlistId, items);
-        setPlaylists((current) => current.map((playlist) =>
-          playlist.id === playlistId ? { ...playlist, itemCount: items.length } : playlist));
-      } else {
-        acceptItems(playlistId, await invokeTauri<PlaylistItem[]>("remove_playlist_item", {
-          playlistId,
-          itemId,
-        }));
-        await refresh();
-      }
-      setError(null);
-      return true;
-    } catch (cause) {
-      await reportMutationError(cause);
-      return false;
-    } finally {
-      if (selectionRef.current === playlistId) setItemsLoading(false);
-    }
-  }, [acceptItems, preview, previewItemsByPlaylist, refresh, reportMutationError]);
-
   const removeItems = useCallback(async (playlistId: number, itemIds: number[]) => {
     if (itemIds.length === 0) return false;
-    setItemsLoading(true);
+    setMutations((count) => count + 1);
     try {
       let items: PlaylistItem[];
       if (preview) {
@@ -395,12 +369,12 @@ export function useLibrary(imports: FileImportActivity) {
       await reportMutationError(cause);
       return false;
     } finally {
-      if (selectionRef.current === playlistId) setItemsLoading(false);
+      setMutations((count) => count - 1);
     }
   }, [acceptItems, preview, previewItemsByPlaylist, refresh, reportMutationError]);
 
   const clearItems = useCallback(async (playlistId: number) => {
-    setItemsLoading(true);
+    setMutations((count) => count + 1);
     try {
       const items = preview
         ? []
@@ -417,7 +391,7 @@ export function useLibrary(imports: FileImportActivity) {
       await reportMutationError(cause);
       return false;
     } finally {
-      if (selectionRef.current === playlistId) setItemsLoading(false);
+      setMutations((count) => count - 1);
     }
   }, [acceptItems, preview, refresh, reportMutationError]);
 
@@ -426,7 +400,7 @@ export function useLibrary(imports: FileImportActivity) {
     itemId: number,
     toPosition: number,
   ) => {
-    setItemsLoading(true);
+    setMutations((count) => count + 1);
     try {
       if (preview) {
         const next = [...(previewItemsByPlaylist[playlistId] ?? [])];
@@ -450,7 +424,7 @@ export function useLibrary(imports: FileImportActivity) {
       await reportMutationError(cause);
       return false;
     } finally {
-      if (selectionRef.current === playlistId) setItemsLoading(false);
+      setMutations((count) => count - 1);
     }
   }, [acceptItems, preview, previewItemsByPlaylist, reportMutationError]);
 
@@ -467,6 +441,8 @@ export function useLibrary(imports: FileImportActivity) {
     dismissRejected,
     error,
     itemsLoading,
+    mutating: mutations > 0,
+    selectImportedPlaylist: changeSelection,
     loading,
     moveItem,
     movePlaylist,
@@ -474,7 +450,6 @@ export function useLibrary(imports: FileImportActivity) {
     refresh,
     rejectedCount: rejectedPaths.length,
     rejectedPaths,
-    removeItem,
     removeItems,
     renamePlaylist,
     selectPlaylist,

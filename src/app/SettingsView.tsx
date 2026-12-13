@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ActionIcon, Button, ColorInput, Group, NumberInput, ScrollArea, SegmentedControl, Select, Slider, Switch, Text, Title, useMantineColorScheme } from "@mantine/core";
 import { Download, RefreshCw } from "lucide-react";
@@ -37,6 +37,7 @@ export function SettingsView({ applicationLifetime, applicationUpdate, busy, des
   } = usePreferences();
   const [backgroundOpacity, setBackgroundOpacity] = useState(lyricsPreferences.backgroundOpacity);
   const [textOpacity, setTextOpacity] = useState(lyricsPreferences.textOpacity);
+  const fontCancelled = useRef(false);
   const [fontDraft, setFontDraft] = useState(String(lyricsPreferences.fontSize));
   const [aboutError, setAboutError] = useState<string | null>(null);
   useEffect(() => setBackgroundOpacity(lyricsPreferences.backgroundOpacity), [lyricsPreferences.backgroundOpacity]);
@@ -61,7 +62,7 @@ export function SettingsView({ applicationLifetime, applicationUpdate, busy, des
     }
   }, []);
   const commitFontSize = useCallback(async (raw: string) => {
-    const parsed = Number(raw);
+    const parsed = Number(raw.trim() || NaN);
     if (!Number.isFinite(parsed)) {
       setFontDraft(String(lyricsPreferences.fontSize));
       return;
@@ -168,7 +169,7 @@ export function SettingsView({ applicationLifetime, applicationUpdate, busy, des
                 data-active={accentColor === color || undefined}
                 key={color}
                 onClick={() => setAccentColor(color as AccentColor)}
-                style={{ backgroundColor: `var(--mantine-color-${color}-6)` }}
+                style={{ backgroundColor: `var(--mantine-color-${color}-filled)` }}
                 type="button"
               />
             ))}
@@ -231,19 +232,25 @@ export function SettingsView({ applicationLifetime, applicationUpdate, busy, des
             allowDecimal={false}
             allowNegative={false}
             aria-label={t("desktopLyrics.fontSize")}
-            clampBehavior="blur"
+            clampBehavior="none"
+            trimLeadingZeroesOnBlur={false}
             className="desktop-lyrics-font-input"
             hideControls
             inputMode="numeric"
             max={64}
             min={16}
-            onBlur={() => void commitFontSize(fontDraft)}
+            onBlur={() => {
+              if (!fontCancelled.current) void commitFontSize(fontDraft);
+              fontCancelled.current = false;
+            }}
             onChange={(value) => setFontDraft(String(value))}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
               if (event.key === "Enter") {
                 event.preventDefault();
-                void commitFontSize(fontDraft);
+                event.currentTarget.blur();
               } else if (event.key === "Escape") {
+                fontCancelled.current = true;
                 setFontDraft(String(lyricsPreferences.fontSize));
                 event.currentTarget.blur();
               }

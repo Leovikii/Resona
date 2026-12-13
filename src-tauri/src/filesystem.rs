@@ -10,6 +10,36 @@ use serde::Serialize;
 use crate::media_source::{expand_same_name_cue, MediaSource};
 use crate::playback::PlaybackFailure;
 
+use encoding_rs::{GBK, UTF_16BE, UTF_16LE};
+use std::borrow::Cow;
+
+pub(crate) fn decode_text(bytes: &[u8]) -> Result<Cow<'_, str>, String> {
+    if let Some(bytes) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(bytes)
+            .map(Cow::Borrowed)
+            .map_err(|error| error.to_string());
+    }
+    if let Some(bytes) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (text, errors) = UTF_16LE.decode_without_bom_handling(bytes);
+        return (!errors)
+            .then_some(text)
+            .ok_or_else(|| "invalid UTF-16LE sidecar".to_owned());
+    }
+    if let Some(bytes) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (text, errors) = UTF_16BE.decode_without_bom_handling(bytes);
+        return (!errors)
+            .then_some(text)
+            .ok_or_else(|| "invalid UTF-16BE sidecar".to_owned());
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(Cow::Borrowed(text));
+    }
+    let (text, errors) = GBK.decode_without_bom_handling(bytes);
+    (!errors)
+        .then_some(text)
+        .ok_or_else(|| "unsupported sidecar encoding".to_owned())
+}
+
 pub fn read_sidecar(path: &Path) -> std::io::Result<Vec<u8>> {
     const LIMIT: u64 = 8 * 1024 * 1024;
     let file = fs::File::open(path)?;

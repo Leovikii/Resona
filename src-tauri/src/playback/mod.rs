@@ -2,7 +2,7 @@
 
 mod output;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -243,7 +243,7 @@ pub trait PlaybackEngine {
         selected_index: usize,
     ) -> Result<PlaybackSnapshot, PlaybackError>;
     fn play_queue_item(&self, id: u64) -> Result<PlaybackSnapshot, PlaybackError>;
-    fn remove_queue_item(&self, id: u64) -> Result<PlaybackSnapshot, PlaybackError>;
+    fn remove_queue_items(&self, ids: Vec<u64>) -> Result<PlaybackSnapshot, PlaybackError>;
     fn move_queue_item(&self, id: u64, to_index: usize) -> Result<PlaybackSnapshot, PlaybackError>;
     fn previous(&self) -> Result<PlaybackSnapshot, PlaybackError>;
     fn next(&self) -> Result<PlaybackSnapshot, PlaybackError>;
@@ -302,8 +302,8 @@ enum AudioCommand {
         id: u64,
         response: ResponseSender,
     },
-    RemoveQueueItem {
-        id: u64,
+    RemoveQueueItems {
+        ids: Vec<u64>,
         response: ResponseSender,
     },
     MoveQueueItem {
@@ -421,8 +421,8 @@ impl PlaybackEngine for RodioPlaybackEngine {
         self.request(|response| AudioCommand::PlayQueueItem { id, response })
     }
 
-    fn remove_queue_item(&self, id: u64) -> CommandResult {
-        self.request(|response| AudioCommand::RemoveQueueItem { id, response })
+    fn remove_queue_items(&self, ids: Vec<u64>) -> CommandResult {
+        self.request(|response| AudioCommand::RemoveQueueItems { ids, response })
     }
 
     fn move_queue_item(&self, id: u64, to_index: usize) -> CommandResult {
@@ -706,8 +706,8 @@ impl AudioActor {
             AudioCommand::PlayQueueItem { id, response } => {
                 (self.play_queue_item(id), response, true)
             }
-            AudioCommand::RemoveQueueItem { id, response } => {
-                (self.remove_queue_item(id), response, false)
+            AudioCommand::RemoveQueueItems { ids, response } => {
+                (self.remove_queue_items(ids), response, false)
             }
             AudioCommand::MoveQueueItem {
                 id,
@@ -825,6 +825,12 @@ impl AudioActor {
     }
 
     fn append_queue(&mut self, sources: Vec<MediaSource>) -> CommandResult {
+        // Appending changes an existing successor only when repeat-all wraps.
+        if self.source_signals.back().is_some_and(|next| {
+            self.source_signals.len() > 1 && self.current_index.is_some_and(|i| next.index < i)
+        }) {
+            self.prepare_queue_edit();
+        }
         for source in sources {
             let id = self.next_queue_id;
             self.next_queue_id = self.next_queue_id.saturating_add(1);
@@ -854,6 +860,7 @@ impl AudioActor {
             })
             .collect::<Vec<_>>();
         let added_count = added.len();
+        self.prepare_queue_edit();
         self.queue.splice(insertion..insertion, added);
         if let Some(current) = self.current_index {
             self.current_index = Some(if insertion <= current {
@@ -861,12 +868,7 @@ impl AudioActor {
             } else {
                 current
             });
-            if matches!(
-                self.snapshot.status,
-                PlaybackStatus::Playing | PlaybackStatus::Paused
-            ) {
-                self.rebuild_current_player()?;
-            }
+            self.refresh_queue_order()?;
         }
         self.sync_snapshot_queue();
         Ok(self.snapshot.clone())
@@ -898,45 +900,58 @@ impl AudioActor {
             self.restored_position_ms = None;
             0
         };
-        self.start_from_index_at(index, position_ms)
+        self.start_from_index_at(index, position_ms, false)
     }
 
-    fn remove_queue_item(&mut self, id: u64) -> CommandResult {
-        let index = self
-            .queue
-            .iter()
-            .position(|item| item.id == id)
-            .ok_or(PlaybackError::QueueItemNotFound)?;
-        let was_current = self.current_index == Some(index);
-        self.queue.remove(index);
-
-        if self.queue.is_empty() {
-            self.stop_player();
-            self.current_index = None;
-            self.snapshot = PlaybackSnapshot {
-                status: PlaybackStatus::Idle,
-                volume: self.snapshot.volume,
-                playback_mode: self.snapshot.playback_mode,
-                output: self.output.snapshot(),
-                ..PlaybackSnapshot::default()
-            };
+    fn remove_queue_items(&mut self, ids: Vec<u64>) -> CommandResult {
+        let removed: HashSet<_> = ids.iter().copied().collect();
+        if removed.len() != ids.len()
+            || self
+                .queue
+                .iter()
+                .filter(|item| removed.contains(&item.id))
+                .count()
+                != ids.len()
+        {
+            return Err(PlaybackError::QueueItemNotFound);
+        }
+        if ids.is_empty() {
             return Ok(self.snapshot.clone());
         }
-
-        if let Some(current) = self.current_index {
-            if was_current {
-                let next = current.min(self.queue.len().saturating_sub(1));
-                return self.start_from_index(next);
-            }
-            self.current_index = Some(if index < current {
-                current - 1
+        if ids.len() == self.queue.len() {
+            self.recovery = None;
+            self.restored_position_ms = None;
+            return self.replace_queue(Vec::new());
+        }
+        self.prepare_queue_edit();
+        let current = self.current_index.map(|index| {
+            let before = self.queue[..index]
+                .iter()
+                .filter(|item| removed.contains(&item.id))
+                .count();
+            (index - before, removed.contains(&self.queue[index].id))
+        });
+        self.queue.retain(|item| !removed.contains(&item.id));
+        if let Some((index, deleted)) = current {
+            if deleted {
+                self.recovery = None;
+                self.restored_position_ms = None;
+                let next = index.min(self.queue.len() - 1);
+                if matches!(
+                    self.snapshot.status,
+                    PlaybackStatus::Playing | PlaybackStatus::Paused
+                ) {
+                    return self.start_from_index_at(
+                        next,
+                        0,
+                        self.snapshot.status == PlaybackStatus::Paused,
+                    );
+                }
+                self.snapshot.position_ms = 0;
+                self.current_index = Some(next);
             } else {
-                current
-            });
-            if self.snapshot.status == PlaybackStatus::Playing
-                || self.snapshot.status == PlaybackStatus::Paused
-            {
-                self.rebuild_current_player()?;
+                self.current_index = Some(index);
+                self.refresh_queue_order()?;
             }
         }
         self.sync_snapshot_queue();
@@ -953,6 +968,7 @@ impl AudioActor {
             return Ok(self.snapshot.clone());
         }
         let bounded_index = to_index.min(self.queue.len() - 1);
+        self.prepare_queue_edit();
         let item = self.queue.remove(from_index);
         self.queue.insert(bounded_index, item);
 
@@ -966,11 +982,7 @@ impl AudioActor {
             } else {
                 current
             });
-            if self.snapshot.status == PlaybackStatus::Playing
-                || self.snapshot.status == PlaybackStatus::Paused
-            {
-                self.rebuild_current_player()?;
-            }
+            self.refresh_queue_order()?;
         }
         self.sync_snapshot_queue();
         Ok(self.snapshot.clone())
@@ -1033,10 +1045,15 @@ impl AudioActor {
     }
 
     fn start_from_index(&mut self, index: usize) -> CommandResult {
-        self.start_from_index_at(index, 0)
+        self.start_from_index_at(index, 0, false)
     }
 
-    fn start_from_index_at(&mut self, index: usize, position_ms: u64) -> CommandResult {
+    fn start_from_index_at(
+        &mut self,
+        index: usize,
+        position_ms: u64,
+        paused: bool,
+    ) -> CommandResult {
         if index >= self.queue.len() {
             return Err(PlaybackError::QueueItemNotFound);
         }
@@ -1081,8 +1098,8 @@ impl AudioActor {
                 .ok_or(PlaybackError::EngineUnavailable)?;
             let player = Player::connect_new(output.mixer());
             player.set_volume(self.snapshot.volume);
+            player.pause();
             let signal = append_marked(&player, decoder, candidate);
-            player.play();
             let bounded_position =
                 duration_ms.map_or(position_ms, |duration| position_ms.min(duration));
             if bounded_position > 0 {
@@ -1090,12 +1107,23 @@ impl AudioActor {
                     .try_seek(Duration::from_millis(bounded_position))
                     .map_err(|error| PlaybackError::Seek(error.to_string()))?;
             }
+            if !paused {
+                player.play();
+            }
             self.player = Some(player);
             self.source_signals.push_back(signal);
             self.current_index = Some(candidate);
-            self.queue[candidate].status = QueueItemStatus::Playing;
+            self.queue[candidate].status = if paused {
+                QueueItemStatus::Paused
+            } else {
+                QueueItemStatus::Playing
+            };
             self.queue[candidate].error = None;
-            self.snapshot.status = PlaybackStatus::Playing;
+            self.snapshot.status = if paused {
+                PlaybackStatus::Paused
+            } else {
+                PlaybackStatus::Playing
+            };
             self.snapshot.position_ms = bounded_position;
             self.restored_position_ms = None;
             self.snapshot.error = None;
@@ -1141,22 +1169,14 @@ impl AudioActor {
         if recovery.index >= self.queue.len() {
             return Ok(());
         }
-        if let Err(error) = self.start_from_index_at(recovery.index, recovery.position_ms) {
+        if let Err(error) =
+            self.start_from_index_at(recovery.index, recovery.position_ms, recovery.paused)
+        {
             self.stop_player();
             self.snapshot.status = PlaybackStatus::Failed;
             self.snapshot.error = Some(error.failure());
             self.sync_snapshot_queue();
             return Err(error);
-        }
-        if recovery.paused {
-            self.player
-                .as_ref()
-                .ok_or(PlaybackError::NothingLoaded)?
-                .pause();
-            self.snapshot.status = PlaybackStatus::Paused;
-            if let Some(index) = self.current_index {
-                self.queue[index].status = QueueItemStatus::Paused;
-            }
         }
         self.sync_snapshot_queue();
         Ok(())
@@ -1312,32 +1332,25 @@ impl AudioActor {
         self.source_signals = retained;
     }
 
-    fn rebuild_current_player(&mut self) -> Result<(), PlaybackError> {
-        let Some(index) = self.current_index else {
-            return Ok(());
-        };
-        let position_ms = self
-            .player
-            .as_ref()
-            .map(|player| duration_to_millis(player.get_pos()))
-            .unwrap_or(self.snapshot.position_ms);
-        let paused = self.snapshot.status == PlaybackStatus::Paused;
-        self.start_from_index(index)?;
-        if position_ms > 0 {
-            let player = self.player.as_ref().ok_or(PlaybackError::NothingLoaded)?;
-            player
-                .try_seek(Duration::from_millis(position_ms))
-                .map_err(|error| PlaybackError::Seek(error.to_string()))?;
-            self.snapshot.position_ms = position_ms;
+    fn prepare_queue_edit(&mut self) {
+        // If a preload already started, process its predecessor's completion
+        // while the signal indices still refer to the original queue.
+        while self.source_signals.len() > 1 {
+            self.cancel_preloaded_sources();
+            if self.source_signals.len() > 1 {
+                self.refresh_playback_state();
+            }
         }
-        if paused {
-            self.player
-                .as_ref()
-                .ok_or(PlaybackError::NothingLoaded)?
-                .pause();
-            self.snapshot.status = PlaybackStatus::Paused;
-            if let Some(index) = self.current_index {
-                self.queue[index].status = QueueItemStatus::Paused;
+    }
+
+    fn refresh_queue_order(&mut self) -> Result<(), PlaybackError> {
+        if let Some(index) = self.current_index {
+            if let Some(recovery) = &mut self.recovery {
+                recovery.index = index;
+            }
+            if let Some(current) = self.source_signals.front_mut() {
+                current.index = index;
+                self.preload_next()?;
             }
         }
         Ok(())
@@ -1709,6 +1722,44 @@ mod tests {
 
         assert!(control.cancel_if_queued());
         assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn edits_keep_the_current_signal_and_validate_batches_before_removal() {
+        let mut actor = AudioActor::new();
+        actor
+            .replace_queue(
+                (0..5)
+                    .map(|i| MediaSource::file(format!("{i}.wav").into()))
+                    .collect(),
+            )
+            .unwrap();
+        actor.current_index = Some(1);
+        actor.snapshot.status = PlaybackStatus::Paused;
+        actor.snapshot.playback_mode = PlaybackMode::RepeatOne;
+        actor.queue[1].status = QueueItemStatus::Paused;
+        let done = Arc::new(AtomicUsize::new(1));
+        actor.source_signals.push_back(QueuedSourceSignal {
+            index: 1,
+            done: done.clone(),
+            state: Arc::new(AtomicUsize::new(SOURCE_QUEUED)),
+        });
+        actor.move_queue_item(2, 4).unwrap();
+        actor
+            .insert_queue(vec![MediaSource::file("new.wav".into())], 0)
+            .unwrap();
+        assert!(actor.remove_queue_items(vec![1, 99]).is_err());
+        assert_eq!(actor.queue.len(), 6);
+        let result = actor.remove_queue_items(vec![1, 3, 6]).unwrap();
+        assert_eq!(result.current_item_id, Some(2));
+        assert_eq!(result.status, PlaybackStatus::Paused);
+        assert_eq!(actor.source_signals[0].index, 2);
+        assert!(Arc::ptr_eq(&actor.source_signals[0].done, &done));
+        assert_eq!(
+            actor.remove_queue_items(vec![2, 4, 5]).unwrap().status,
+            PlaybackStatus::Idle
+        );
+        assert!(actor.source_signals.is_empty());
     }
 
     #[test]
@@ -2121,7 +2172,9 @@ mod tests {
             [1, 3, 4, 2]
         );
 
-        let removed = engine.remove_queue_item(1).expect("remove queue item");
+        let removed = engine
+            .remove_queue_items(vec![1])
+            .expect("remove queue item");
         assert_eq!(
             removed.queue.iter().map(|item| item.id).collect::<Vec<_>>(),
             [3, 4, 2]
@@ -2322,6 +2375,32 @@ mod tests {
         assert!(changed.position_ms >= before.position_ms);
         assert!(after.position_ms >= changed.position_ms);
         engine.stop().ok();
+    }
+
+    #[test]
+    #[ignore = "requires a real output device; playback is muted"]
+    fn live_queue_edits_preserve_the_current_source() {
+        let mut actor = AudioActor::new();
+        actor.set_volume(0.0).unwrap();
+        let source = MediaSource::file(fixture_directory().join("seek_48000_24_stereo.flac"));
+        actor
+            .replace_queue_and_play(vec![source.clone(), source.clone()], 0)
+            .unwrap();
+        let current = actor.queue[0].id;
+        let signal = Arc::clone(&actor.source_signals[0].state);
+        let preload = Arc::clone(&actor.source_signals[1].state);
+        actor.append_queue(vec![source.clone()]).unwrap();
+        assert!(Arc::ptr_eq(&preload, &actor.source_signals[1].state));
+        actor.insert_queue(vec![source], 0).unwrap();
+        actor.move_queue_item(current, 2).unwrap();
+        actor.remove_queue_items(vec![actor.queue[0].id]).unwrap();
+        assert_eq!(actor.snapshot.current_item_id, Some(current));
+        assert_eq!(actor.snapshot.status, PlaybackStatus::Playing);
+        assert!(Arc::ptr_eq(&signal, &actor.source_signals[0].state));
+        actor.pause().unwrap();
+        actor.move_queue_item(current, 0).unwrap();
+        assert!(actor.player.as_ref().unwrap().is_paused());
+        assert!(Arc::ptr_eq(&signal, &actor.source_signals[0].state));
     }
 
     fn fixture_directory() -> PathBuf {

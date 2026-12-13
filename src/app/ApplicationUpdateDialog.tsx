@@ -34,7 +34,7 @@ export default function ApplicationUpdateDialog({ applicationUpdate, onClose, op
   const openExternal = useCallback(async (url: string) => {
     if (!/^https?:\/\//i.test(url)) return;
     if (isTauriRuntime()) {
-      await invokeTauri("open_external_url", { url });
+      await invokeTauri("open_external_url", { url }).catch((error) => console.error("Unable to open release link", error));
     } else {
       window.open(url, "_blank", "noopener,noreferrer");
     }

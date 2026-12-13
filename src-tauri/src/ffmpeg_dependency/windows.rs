@@ -244,7 +244,13 @@ impl FfmpegDependencyService {
         remove_file_if_present(&archive_path)?;
 
         let user_agent = concat!("Resona/", env!("CARGO_PKG_VERSION"));
-        let mut response = ureq::get(&self.spec.source_url)
+        let config = ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(15)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+            .timeout_recv_body(Some(std::time::Duration::from_secs(600)))
+            .build();
+        let mut response = ureq::Agent::new_with_config(config)
+            .get(&self.spec.source_url)
             .header("User-Agent", user_agent)
             .call()
             .map_err(|error| {
@@ -309,6 +315,7 @@ impl FfmpegDependencyService {
                 error,
             )
         })?;
+        drop(output);
         let archive_hash = upper_hex(hasher.finalize());
         if archive_hash != self.spec.archive_sha256 {
             remove_file_if_present(&archive_path)?;

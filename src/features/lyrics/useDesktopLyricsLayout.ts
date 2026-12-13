@@ -17,7 +17,7 @@ const initialLayout = {
   mode: "single" as DesktopLyricsLayoutMode,
 };
 
-export function useDesktopLyricsLayout(text: string, fontSize: number): DesktopLyricsLayout {
+export function useDesktopLyricsLayout(text: string, fontSize: number, lineKey: string): DesktopLyricsLayout {
   const containerRef = useRef<HTMLDivElement>(null);
   const nowrapMeasureRef = useRef<HTMLSpanElement>(null);
   const wrappedMeasureRef = useRef<HTMLDivElement>(null);
@@ -54,7 +54,7 @@ export function useDesktopLyricsLayout(text: string, fontSize: number): DesktopL
     const observer = new ResizeObserver(measure);
     observer.observe(container);
     return () => observer.disconnect();
-  }, [fontSize, text]);
+  }, [fontSize, text, lineKey]);
 
   return {
     containerRef,

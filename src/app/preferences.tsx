@@ -80,6 +80,15 @@ export function AppProvider({ children }: PropsWithChildren) {
         activeClassName: "resona-active",
         primaryColor: accentColor as MantineColor,
         primaryShade: { light: 7, dark: 5 },
+        colors: {
+          violet: ["#f6efff", "#eadbff", "#e4cdff", "#ddc0ff", "#d5b3fb", "#cba6f7", "#a576ec", "#8839ef", "#7029d1", "#5b21b6"],
+          blue: ["#edf4ff", "#dbeafe", "#c5dcff", "#accbff", "#9ac0fd", "#89b4fa", "#5086f6", "#1d5ce0", "#1d4ed8", "#193f9f"],
+          green: ["#e8f8e3", "#d5f6cf", "#c6f3be", "#bbedb2", "#aeeaae", "#a6e3a1", "#40a02b", "#287523", "#22631d", "#194e17"],
+          pink: ["#fff0f7", "#ffe5f3", "#ffddf1", "#ffd6f0", "#fac9e9", "#f5c2e7", "#ea76cb", "#ab307e", "#94256a", "#731b52"],
+          yellow: ["#fff8e8", "#fff3d9", "#fff0cc", "#ffebc0", "#fce6b6", "#f9e2af", "#df8e1d", "#925809", "#794708", "#603605"],
+          dark: ["#cdd6f4", "#bac2de", "#a6adc8", "#9399b2", "#6c7086", "#45475a", "#313244", "#1e1e2e", "#181825", "#11111b"],
+          gray: ["#e6e9ef", "#dce0e8", "#ccd0da", "#bcc0cc", "#acb0be", "#9ca0b0", "#7c7f93", "#6c6f85", "#5c5f77", "#4c4f69"],
+        },
         autoContrast: true,
         luminanceThreshold: 0.3,
         defaultRadius: "sm",
@@ -128,6 +137,8 @@ export function AppProvider({ children }: PropsWithChildren) {
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
+      if (event.key === "resona-accent") setAccentColorState(readPreference("resona-accent", accentColors, "violet"));
+      if (event.key === "resona-locale") setLocaleState(readPreference("resona-locale", ["system", "zh-CN", "en"] as const, "system"));
       if (event.key?.startsWith("resona-desktop-lyrics-")) {
         setDesktopLyricsState(readDesktopLyricsPreferences());
       }

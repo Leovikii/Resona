@@ -1,3 +1,4 @@
+import { formatBytes } from "../shared/utils/format";
 import { Hint } from "../shared/ui/Hint";
 import { useFileImportActivity } from "../shared/bridge/useFileImportActivity";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -127,10 +128,15 @@ export default function AudioCompressionApp() {
     : formatBytes(compression.snapshot.items.reduce((total, item) => total + item.sourceBytes, 0));
 
   useEffect(() => {
-    document.documentElement.dataset.window = "audio-compression";
     document.title = `${t("app.name")} - ${t("tools.compression")}`;
     if (isTauriRuntime()) {
-      void getCurrentWindow().setTitle(document.title);
+      void getCurrentWindow().setTitle(document.title).catch((error) => console.error("Unable to set compression title", error));
+    }
+  }, [t]);
+
+  useEffect(() => {
+    document.documentElement.dataset.window = "audio-compression";
+    if (isTauriRuntime()) {
       void initializeCurrentWindowMaterial()
         .then(() => getCurrentWindow().show())
         .catch((error) => {
@@ -140,7 +146,7 @@ export default function AudioCompressionApp() {
     return () => {
       delete document.documentElement.dataset.window;
     };
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     const result = reconcileCompressionRootExpansion(
@@ -172,11 +178,15 @@ export default function AudioCompressionApp() {
     });
   }, [ancestors, compression.snapshot.taskId, runningSources, expanded]);
 
+  const dropRef = useRef({ locked, addInputs });
+  dropRef.current = { locked, addInputs };
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void onFileDragDropEvent((event) => {
+      if (disposed) return;
+      const { locked, addInputs } = dropRef.current;
       if (event.payload.type === "leave") {
         setDragActive(false);
         return;
@@ -192,12 +202,12 @@ export default function AudioCompressionApp() {
     }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
-    });
+    }).catch((error) => console.error("Unable to listen for native file drops", error));
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, [addInputs, locked]);
+  }, []);
 
   const reportSelectionError = (error: unknown) => {
     const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
@@ -562,12 +572,4 @@ function collectReadyBytes(nodes: CompressionScanNode[]): number {
     (total, node) => total + (node.kind === "file" && node.ready ? node.sourceBytes : 0) + collectReadyBytes(node.children),
     0,
   );
-}
-
-function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const unit = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const value = bytes / 1024 ** unit;
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: unit === 0 ? 0 : 1 }).format(value)} ${units[unit]}`;
 }

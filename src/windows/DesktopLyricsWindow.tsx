@@ -101,7 +101,7 @@ export default function DesktopLyricsWindow() {
       current: lines[index]?.text || "\u00a0",
       next: lines[index + 1]?.text ?? "",
     };
-  }, [error, lyrics, playback.path, t]);
+  }, [error, initialized, lyrics, playback.path, t]);
 
   const preview = !isTauriRuntime();
   const previewParameters = preview ? new URLSearchParams(window.location.search) : null;
@@ -112,7 +112,8 @@ export default function DesktopLyricsWindow() {
     ? normalizedPreviewNumber(previewParameters.get("lyricsWidth"), 320, 1600)
     : null;
   const fontSize = previewFontSize ?? preferences.fontSize;
-  const layout = useDesktopLyricsLayout(display.current, fontSize);
+  const lineKey = `${lyrics.revision}-${lyrics.activeLineIndex}`;
+  const layout = useDesktopLyricsLayout(display.current, fontSize, lineKey);
   const activeLineTiming = useStableDesktopLyricsTiming({
     identity: `${playback.path ?? ""}\0${lyrics.revision}\0${lyrics.activeLineIndex ?? ""}\0${layout.mode}\0${layout.marqueeDistance}`,
     lines: lyrics.document?.lines ?? [],
@@ -290,7 +291,7 @@ export default function DesktopLyricsWindow() {
       <div
         className="desktop-lyrics-copy"
         data-layout-mode={layout.mode}
-        key={`${lyrics.revision}-${lyrics.activeLineIndex}`}
+        key={lineKey}
         ref={layout.containerRef}
       >
         <div aria-hidden="true" className="desktop-lyrics-measure-clip">

@@ -127,11 +127,7 @@ impl MainWindowService {
 
     pub fn restore<R: Runtime>(&self, app: &AppHandle<R>) -> Result<(), MainWindowFailure> {
         let window = main_window(app)?;
-        let scale = window.scale_factor().map_err(window_operation_failure)?;
-        {
-            let mut state = self.lock_state()?;
-            state.migrate_geometry(scale, window_geometry::supports_absolute_position());
-        }
+        self.lock_state()?.validate_geometry_version();
         let observed = Arc::clone(&self.state);
         window_geometry::observe_size(&window, move |size, maximized| {
             match observed.lock() {
@@ -275,21 +271,10 @@ impl MainWindowService {
 }
 
 impl StoredMainWindowState {
-    fn migrate_geometry(&mut self, scale: f64, legacy_is_client_size: bool) {
-        if self.geometry_version == 0 {
-            for slot in [&mut self.wide, &mut self.compact] {
-                if legacy_is_client_size {
-                    if let Some(geometry) = slot {
-                        let logical = PhysicalSize::new(geometry.width, geometry.height)
-                            .to_logical::<u32>(scale);
-                        geometry.width = logical.width;
-                        geometry.height = logical.height;
-                    }
-                } else {
-                    // Old GTK records include titlebars/shadows and may mix both modes.
-                    *slot = None;
-                }
-            }
+    fn validate_geometry_version(&mut self) {
+        if self.geometry_version != 1 {
+            self.wide = None;
+            self.compact = None;
             self.geometry_version = 1;
         }
     }
@@ -384,10 +369,14 @@ fn planned_geometry<R: Runtime>(
             {
                 let size =
                     LogicalSize::new(geometry.width, geometry.height).to_physical::<u32>(scale);
-                geometry.x =
-                    area.position.x + area.size.width.saturating_sub(size.width) as i32 / 2;
-                geometry.y =
-                    area.position.y + area.size.height.saturating_sub(size.height) as i32 / 2;
+                geometry.x = area
+                    .position
+                    .x
+                    .saturating_add_unsigned(area.size.width.saturating_sub(size.width) / 2);
+                geometry.y = area
+                    .position
+                    .y
+                    .saturating_add_unsigned(area.size.height.saturating_sub(size.height) / 2);
             }
         }
         if let Some(constrained) = constrain_geometry(geometry.clone(), &areas, scale) {
@@ -428,16 +417,25 @@ fn constrain_geometry(
     work_areas: &[tauri::PhysicalRect<i32, u32>],
     scale: f64,
 ) -> Option<WindowGeometry> {
-    let area = work_areas
+    let mut areas = work_areas
         .iter()
+        .filter(|area| area.size.width > 0 && area.size.height > 0);
+    let first = areas.clone().next()?;
+    let area = areas
         .find(|area| intersects(&saved, area, scale))
-        .or_else(|| work_areas.first())?;
+        .unwrap_or(first);
     let physical = LogicalSize::new(saved.width, saved.height).to_physical::<u32>(scale);
     let width = physical.width.min(area.size.width).max(1);
     let height = physical.height.min(area.size.height).max(1);
     let logical = PhysicalSize::new(width, height).to_logical::<u32>(scale);
-    let max_x = area.position.x + area.size.width as i32 - width as i32;
-    let max_y = area.position.y + area.size.height as i32 - height as i32;
+    let max_x = area
+        .position
+        .x
+        .saturating_add_unsigned(area.size.width.saturating_sub(width));
+    let max_y = area
+        .position
+        .y
+        .saturating_add_unsigned(area.size.height.saturating_sub(height));
     Some(WindowGeometry {
         x: saved.x.clamp(area.position.x, max_x),
         y: saved.y.clamp(area.position.y, max_y),
@@ -449,10 +447,10 @@ fn constrain_geometry(
 
 fn intersects(geometry: &WindowGeometry, area: &tauri::PhysicalRect<i32, u32>, scale: f64) -> bool {
     let size = LogicalSize::new(geometry.width, geometry.height).to_physical::<u32>(scale);
-    geometry.x < area.position.x + area.size.width as i32
-        && geometry.x + size.width as i32 > area.position.x
-        && geometry.y < area.position.y + area.size.height as i32
-        && geometry.y + size.height as i32 > area.position.y
+    geometry.x < area.position.x.saturating_add_unsigned(area.size.width)
+        && geometry.x.saturating_add_unsigned(size.width) > area.position.x
+        && geometry.y < area.position.y.saturating_add_unsigned(area.size.height)
+        && geometry.y.saturating_add_unsigned(size.height) > area.position.y
 }
 
 fn main_window<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, MainWindowFailure> {
@@ -786,21 +784,20 @@ mod tests {
     }
 
     #[test]
-    fn legacy_geometry_migration_preserves_layout_and_converts_windows_pixels_once() {
-        let bytes = r#"{"layoutMode":"compact","wide":{"x":100,"y":50,"width":2160,"height":1400,"maximized":false},"compact":{"x":100,"y":50,"width":840,"height":1440,"maximized":false}}"#;
-        let mut windows: StoredMainWindowState = serde_json::from_str(bytes).unwrap();
-        windows.migrate_geometry(2.0, true);
-        assert_eq!(windows.layout_mode, MainWindowLayoutMode::Compact);
-        assert_eq!(windows.geometry_version, 1);
-        assert_eq!(windows.wide.as_ref().unwrap().width, 1080);
-        assert_eq!(windows.compact.as_ref().unwrap().height, 720);
-        assert_eq!(windows.wide.as_ref().unwrap().x, 100);
-        windows.migrate_geometry(1.5, true);
-        assert_eq!(windows.wide.as_ref().unwrap().width, 1080);
-        let mut linux: StoredMainWindowState = serde_json::from_str(bytes).unwrap();
-        linux.migrate_geometry(2.0, false);
-        assert_eq!(linux.layout_mode, MainWindowLayoutMode::Compact);
-        assert!(linux.wide.is_none() && linux.compact.is_none());
+    fn unknown_geometry_versions_keep_layout_but_reset_dimensions() {
+        for version in [0, 2] {
+            let mut state = StoredMainWindowState {
+                layout_mode: MainWindowLayoutMode::Compact,
+                geometry_version: version,
+                wide: Some(geometry(2160, 1400)),
+                compact: Some(geometry(840, 1440)),
+                ..Default::default()
+            };
+            state.validate_geometry_version();
+            assert_eq!(state.layout_mode, MainWindowLayoutMode::Compact);
+            assert_eq!(state.geometry_version, 1);
+            assert!(state.wide.is_none() && state.compact.is_none());
+        }
     }
 
     #[test]
@@ -848,6 +845,21 @@ mod tests {
         assert_eq!(state.wide.as_ref().unwrap().width, 980);
         state.observe_geometry(0, geometry(900, 600));
         assert_eq!(state.wide.as_ref().unwrap().width, 900);
+    }
+
+    #[test]
+    fn fractional_scale_skips_empty_areas_and_handles_rounding_up() {
+        let area = tauri::PhysicalRect {
+            position: PhysicalPosition::new(-1000, 0),
+            size: PhysicalSize::new(1000, 700),
+        };
+        let empty = tauri::PhysicalRect {
+            position: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(0, 0),
+        };
+        let saved = geometry(1080, 700);
+        let restored = constrain_geometry(saved, &[empty, area], 1.5).unwrap();
+        assert_eq!((restored.x, restored.y), (-1000, 0));
     }
 
     #[test]

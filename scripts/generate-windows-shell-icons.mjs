@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -63,7 +64,18 @@ const generatedOutputs = [];
 for (const [sourcePath, outputs] of iconSets) {
   const staging = mkdtempSync(join(tmpdir(), "resona-icon-"));
   try {
-    const source = resolve(projectRoot, sourcePath);
+    let source = resolve(projectRoot, sourcePath);
+    const fileIcon = sourcePath.startsWith("assets/resona-file-");
+    if (fileIcon || sourcePath === "assets/resona-icon.svg") {
+      // R1 spans y=3.406..46, with the file badge stroke reaching 46.5.
+      // Only change the square viewport in staging, keeping every path proportional.
+      const viewBox = fileIcon ? "2.4 3.35 43.2 43.2" : "2.65 3.35 42.7 42.7";
+      const svg = readFileSync(source, "utf8");
+      const framed = svg.replace('viewBox="0 0 48 48"', `viewBox="${viewBox}"`);
+      if (framed === svg) throw new Error("Review the R1 icon crop for the new viewBox");
+      source = join(staging, basename(sourcePath));
+      writeFileSync(source, framed);
+    }
     const result = spawnSync(
       process.execPath,
       [tauriCli, "icon", source, "--output", staging],

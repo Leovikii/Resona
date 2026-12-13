@@ -168,6 +168,10 @@ pub fn show_menu<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
                 return;
             }
             let menu = GetSystemMenu(hwnd, false);
+            if menu.0 == 0 {
+                log::warn!("System menu unavailable");
+                return;
+            }
             let maximized = IsZoomed(hwnd).as_bool();
             EnableMenuItem(
                 menu,

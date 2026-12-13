@@ -46,7 +46,7 @@ export function OverflowMarquee({ auto = false, className, observe = true, text 
       data-overflow={measurement.overflow || undefined}
       onFocus={observe ? undefined : measure}
       onPointerDown={observe ? undefined : measure}
-      onPointerEnter={observe ? undefined : measure}
+      onPointerOverCapture={observe ? undefined : measure}
       ref={viewportRef}
       style={{ "--marquee-duration": `${measurement.duration}s` } as React.CSSProperties}
     >

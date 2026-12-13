@@ -42,6 +42,8 @@ test("an edit completing after navigation does not replace the newly selected li
   host.pending[0].resolve([{ id: 11, playlistId: 1 }]);
   await selected;
   const edit = host.render().clearItems(1);
+  assert.equal(host.render().itemsLoading, false);
+  assert.equal(host.render().mutating, true);
   const navigation = host.render().selectPlaylist(2);
   host.pending[2].resolve([{ id: 22, playlistId: 2 }]);
   await navigation;
@@ -49,6 +51,7 @@ test("an edit completing after navigation does not replace the newly selected li
   await Promise.resolve();
   host.pending[3].resolve([{ id: 1 }, { id: 2 }]);
   await edit;
+  assert.equal(host.render().mutating, false);
   assert.equal(host.render().selectedPlaylistId, 2);
   assert.equal(host.render().selectedItems[0].id, 22);
 });
@@ -67,4 +70,22 @@ test("a committed edit with failed playback sync reloads saved rows and keeps th
   assert.equal(await edit, false);
   assert.deepEqual(host.render().selectedItems, []);
   assert.equal(host.render().error.code, "playback_sequence_sync_failed");
+});
+
+test("drops can select the committed rows without waiting for an obsolete list request", async () => {
+  const host = mountLibrary();
+  const old = host.render().selectPlaylist(1);
+  const drop = host.render().addItems(2, ["track.wav"]);
+  const result = { playlist: { id: 2 }, items: [{ id: 22, playlistId: 2 }], rejected: [] };
+  host.pending[1].resolve(result);
+  await new Promise(setImmediate);
+  host.pending[2].resolve([{ id: 1 }, result.playlist]);
+  const saved = await drop;
+  host.render().selectImportedPlaylist(saved.playlist.id, saved.items);
+  host.pending[0].resolve([{ id: 11, playlistId: 1 }]);
+  await old;
+  assert.equal(host.render().selectedPlaylistId, 2);
+  assert.deepEqual(host.render().selectedItems, result.items);
+  assert.equal(host.render().itemsLoading, false);
+  assert.equal(host.render().mutating, false);
 });

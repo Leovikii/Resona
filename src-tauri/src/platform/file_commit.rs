@@ -38,9 +38,48 @@ pub fn commit_new_file(temporary: &Path, destination: &Path) -> io::Result<()> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        // POSIX rename replaces existing files; linking publishes without that race.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::{c_char, c_int, c_uint, CString};
+            use std::os::unix::ffi::OsStrExt;
+            unsafe extern "C" {
+                fn renameat2(
+                    old_dir: c_int,
+                    old: *const c_char,
+                    new_dir: c_int,
+                    new: *const c_char,
+                    flags: c_uint,
+                ) -> c_int;
+            }
+            const AT_FDCWD: c_int = -100;
+            const RENAME_NOREPLACE: c_uint = 1;
+            let old = CString::new(temporary.as_os_str().as_bytes())?;
+            let new = CString::new(destination.as_os_str().as_bytes())?;
+            // SAFETY: both C strings remain live and the call does not retain them.
+            if unsafe {
+                renameat2(
+                    AT_FDCWD,
+                    old.as_ptr(),
+                    AT_FDCWD,
+                    new.as_ptr(),
+                    RENAME_NOREPLACE,
+                )
+            } == 0
+            {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            // EINVAL, ENOSYS or EOPNOTSUPP: filesystem or kernel lacks this flag.
+            if !matches!(error.raw_os_error(), Some(22 | 38 | 95)) {
+                return Err(error);
+            }
+        }
+        // The destination is committed once the hard link succeeds.
         std::fs::hard_link(temporary, destination)?;
-        std::fs::remove_file(temporary)
+        if let Err(error) = std::fs::remove_file(temporary) {
+            log::warn!("Committed output but could not remove temporary file: {error}");
+        }
+        Ok(())
     }
 }
 

@@ -9,10 +9,10 @@ const sourcePath = resolve(projectRoot, "assets", "resona-icon.svg");
 const checkOnly = process.argv.includes("--check");
 
 const sourcePalette = {
-  body: "#6f00d9",
-  highlight: "#a000ff",
-  structure: "#440080",
-  metal: "#e2c6ff",
+  body: "#8839ef",
+  highlight: "#cba6f7",
+  structure: "#5b21b6",
+  metal: "#e9d5ff",
 };
 
 const formats = [
@@ -21,12 +21,19 @@ const formats = [
     label: "MP3",
     colorName: "blue",
     palette: {
-      body: "#2979ff",
-      highlight: "#82b1ff",
-      structure: "#0d47a1",
-      metal: "#e3f2fd",
+      body: "#1e66f5",
+      highlight: "#89b4fa",
+      structure: "#1d4ed8",
+      metal: "#dbeafe",
     },
-    labelStart: 8.796,
+    badge: {
+      top: "#142a63",
+      bottom: "#0c193d",
+      stroke: "#89b4fa",
+    },
+    labelScale: 0.0148,
+    labelX: 8.3,
+    labelY: 41.4,
     glyphs: [
       [
         0,
@@ -47,12 +54,19 @@ const formats = [
     label: "WAV",
     colorName: "yellow",
     palette: {
-      body: "#ffab00",
-      highlight: "#ffd740",
-      structure: "#9a5a00",
-      metal: "#fff3c4",
+      body: "#df8e1d",
+      highlight: "#f9e2af",
+      structure: "#a16207",
+      metal: "#fef3c7",
     },
-    labelStart: 7.144,
+    badge: {
+      top: "#472c08",
+      bottom: "#2b1a04",
+      stroke: "#f9e2af",
+    },
+    labelScale: 0.0134,
+    labelX: 7.8,
+    labelY: 40.9,
     glyphs: [
       [
         0,
@@ -68,9 +82,16 @@ const formats = [
   {
     id: "flac",
     label: "FLAC",
-    colorName: "violet",
+    colorName: "mauve",
     palette: sourcePalette,
-    labelStart: 6.367,
+    badge: {
+      top: "#2e1854",
+      bottom: "#1b1033",
+      stroke: "#cba6f7",
+    },
+    labelScale: 0.013,
+    labelX: 7.6,
+    labelY: 40.7,
     glyphs: [
       [0, "M523 430V280H273V0H73V730H543V570H273V430Z"],
       [551, "M278 730V165H573V0H73V730Z"],
@@ -106,25 +127,32 @@ function labelPaths(format) {
         `    <path${offset === 0 ? "" : ` transform="translate(${offset})"`} d="${path}"/>`,
     )
     .join("\n");
-  return `  <g transform="translate(${format.labelStart} 39.5) scale(0.014 -0.014)" fill="#fafafa" aria-hidden="true">\n${paths}\n  </g>`;
+  return `  <g transform="translate(${format.labelX} ${format.labelY}) scale(${format.labelScale} -${format.labelScale})" fill="#ffffff" aria-hidden="true">\n${paths}\n  </g>`;
 }
 
 function renderFileIcon(mainIcon, format) {
-  const geometry = mainIcon.match(
-    /  <g transform="translate\(-6\.3158 -6\.3158\) scale\(1\.2632\)">\r?\n([\s\S]*?)\r?\n  <\/g>/,
-  )?.[1].replaceAll("\r\n", "\n");
-  if (!geometry) {
-    throw new Error("Could not locate the main icon geometry group");
+  const inner = mainIcon
+    .replace(/^[\s\S]*?<desc[^>]*>[\s\S]*?<\/desc>\r?\n/, "")
+    .replace(/\r?\n<\/svg>\s*$/, "")
+    .replaceAll("\r\n", "\n");
+  if (!inner.includes('id="resona-mark"') || !inner.includes("</defs>")) {
+    throw new Error("Could not locate the main icon defs or geometry group");
   }
+  const badgeGradient = `    <linearGradient id="badgeBg" x1="6" y1="25.5" x2="42" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="${format.badge.top}"/>
+      <stop offset="100%" stop-color="${format.badge.bottom}"/>
+    </linearGradient>\n  </defs>`;
+  const recolored = replacePalette(inner, format.palette).replace(
+    "  </defs>",
+    badgeGradient,
+  );
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-labelledby="title desc">
   <title id="title">Resona ${format.label} file icon</title>
-  <desc id="desc">The ${format.colorName} Resona turntable with a dark format band labelled ${format.label}.</desc>
-  <g transform="translate(-6.3158 -6.3158) scale(1.2632)">
-${replacePalette(geometry, format.palette)}
-  <path d="M5 26h38v8a9 9 0 0 1-9 9H14a9 9 0 0 1-9-9z" fill="#212121"/>
+  <desc id="desc">The ${format.colorName} Resona folded ribbon with a tinted deep glass ${format.label} badge overlaid on the lower area.</desc>
+${recolored}
+  <rect x="5.8" y="25.5" width="36.4" height="20.5" rx="4.5" fill="url(#badgeBg)" fill-opacity="0.94" stroke="${format.badge.stroke}" stroke-opacity="0.55" stroke-width="1"/>
 ${labelPaths(format)}
-  </g>
 </svg>
 `;
 }

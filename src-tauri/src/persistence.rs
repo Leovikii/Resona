@@ -356,33 +356,26 @@ impl PersistenceService {
         if item_ids.is_empty() {
             return self.list_playlist_items(playlist_id);
         }
-        let mut unique_ids = item_ids.to_vec();
-        unique_ids.sort_unstable();
-        unique_ids.dedup();
+        let unique_ids: std::collections::HashSet<_> = item_ids.iter().copied().collect();
         if unique_ids.len() != item_ids.len() {
             return Err(PersistenceError::PlaylistItemNotFound);
         }
         let connection = self.connection.lock().map_err(|_| poisoned())?;
         ensure_playlist_exists(&connection, playlist_id)?;
         let transaction = connection.unchecked_transaction().map_err(query_error)?;
-        let existing = list_playlist_items_with_connection(&transaction, playlist_id)?;
-        let existing_ids = existing
-            .iter()
-            .map(|item| item.id)
-            .collect::<std::collections::HashSet<_>>();
-        if !unique_ids
-            .iter()
-            .all(|item_id| existing_ids.contains(item_id))
         {
-            return Err(PersistenceError::PlaylistItemNotFound);
-        }
-        for item_id in unique_ids {
-            transaction
-                .execute(
-                    "DELETE FROM playlist_items WHERE playlist_id = ?1 AND id = ?2",
-                    params![playlist_id, item_id],
-                )
+            let mut delete = transaction
+                .prepare("DELETE FROM playlist_items WHERE playlist_id = ?1 AND id = ?2")
                 .map_err(query_error)?;
+            for item_id in unique_ids {
+                if delete
+                    .execute(params![playlist_id, item_id])
+                    .map_err(query_error)?
+                    == 0
+                {
+                    return Err(PersistenceError::PlaylistItemNotFound);
+                }
+            }
         }
         normalize_item_positions(&transaction, playlist_id)?;
         touch_playlist(&transaction, playlist_id)?;
@@ -500,15 +493,17 @@ fn migrate(connection: &Connection) -> Result<(), PersistenceError> {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| PersistenceError::Migration(error.to_string()))?;
-    if version > SCHEMA_VERSION {
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    if version != 0 {
         return Err(PersistenceError::Migration(format!(
-            "数据库版本 {version} 高于应用支持的版本 {SCHEMA_VERSION}"
+            "不支持数据库版本 {version}，当前仅支持版本 {SCHEMA_VERSION}"
         )));
     }
-    if version == 0 {
-        connection
-            .execute_batch(
-                "BEGIN;
+    connection
+        .execute_batch(
+            "BEGIN;
                  CREATE TABLE playlists (
                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                    name TEXT NOT NULL UNIQUE,
@@ -540,103 +535,8 @@ fn migrate(connection: &Connection) -> Result<(), PersistenceError> {
                  );
                  PRAGMA user_version = 7;
                  COMMIT;",
-            )
-            .map_err(|error| PersistenceError::Migration(error.to_string()))?;
-        return Ok(());
-    }
-    if version < 3 {
-        migrate_legacy_schema(connection)?;
-    }
-    if version < 4 {
-        connection
-            .execute_batch(
-                "BEGIN;
-                 CREATE TABLE IF NOT EXISTS app_state (
-                   key TEXT PRIMARY KEY,
-                   value TEXT NOT NULL
-                 );
-                 PRAGMA user_version = 4;
-                 COMMIT;",
-            )
-            .map_err(|error| PersistenceError::Migration(error.to_string()))?;
-    }
-    if version < 5 {
-        connection
-            .execute_batch(
-                "BEGIN;
-                 DROP TABLE IF EXISTS recent_plays;
-                 PRAGMA user_version = 5;
-                 COMMIT;",
-            )
-            .map_err(|error| PersistenceError::Migration(error.to_string()))?;
-    }
-    if version < 6 {
-        connection
-            .execute_batch(
-                "BEGIN;
-                 ALTER TABLE playlist_items ADD COLUMN folder_root TEXT;
-                 PRAGMA user_version = 6;
-                 COMMIT;",
-            )
-            .map_err(|error| PersistenceError::Migration(error.to_string()))?;
-    }
-    if version < 7 {
-        connection
-            .execute_batch(
-                "BEGIN;
-                 ALTER TABLE playlist_items ADD COLUMN cue_path TEXT;
-                 ALTER TABLE playlist_items ADD COLUMN cue_track_number INTEGER;
-                 ALTER TABLE playlist_items ADD COLUMN cue_title TEXT;
-                 ALTER TABLE playlist_items ADD COLUMN cue_performer TEXT;
-                 ALTER TABLE playlist_items ADD COLUMN cue_album TEXT;
-                 ALTER TABLE playlist_items ADD COLUMN cue_start_ms INTEGER;
-                 ALTER TABLE playlist_items ADD COLUMN cue_end_ms INTEGER;
-                 PRAGMA user_version = 7;
-                 COMMIT;",
-            )
-            .map_err(|error| PersistenceError::Migration(error.to_string()))?;
-    }
-    Ok(())
-}
-
-fn migrate_legacy_schema(connection: &Connection) -> Result<(), PersistenceError> {
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(migration_error)?;
-    transaction
-        .execute(
-            "ALTER TABLE playlists ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
-            [],
         )
-        .map_err(migration_error)?;
-    let playlist_ids = {
-        let mut statement = transaction
-            .prepare("SELECT id FROM playlists ORDER BY updated_at DESC, id DESC")
-            .map_err(migration_error)?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, i64>(0))
-            .map_err(migration_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(migration_error)?;
-        rows
-    };
-    for (position, id) in playlist_ids.into_iter().enumerate() {
-        transaction
-            .execute(
-                "UPDATE playlists SET position = ?1 WHERE id = ?2",
-                params![position as i64, id],
-            )
-            .map_err(migration_error)?;
-    }
-    transaction
-        .execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_playlists_order ON playlists(position, id);
-             DROP TABLE IF EXISTS media_records;
-             DROP TABLE IF EXISTS managed_folders;
-             PRAGMA user_version = 3;",
-        )
-        .map_err(migration_error)?;
-    transaction.commit().map_err(migration_error)
+        .map_err(migration_error)
 }
 
 fn list_playlists_with_connection(
@@ -757,31 +657,33 @@ fn insert_playlist_items(
             params![items.len() as i64, playlist_id, start_position],
         )
         .map_err(query_error)?;
-    for (offset, item) in items.iter().enumerate() {
-        let display_name = item.source.display_name();
-        let cue = item.source.cue.as_ref();
-        transaction
-            .execute(
-                "INSERT INTO playlist_items
+    let mut insert = transaction
+        .prepare(
+            "INSERT INTO playlist_items
                  (playlist_id, path, display_name, position, folder_root, cue_path,
                   cue_track_number, cue_title, cue_performer, cue_album, cue_start_ms, cue_end_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    playlist_id,
-                    item.source.path.to_string_lossy(),
-                    display_name,
-                    start_position + offset as i64,
-                    item.folder_root,
-                    cue.map(|value| value.cue_path.to_string_lossy().into_owned()),
-                    cue.map(|value| i64::from(value.track_number)),
-                    cue.and_then(|value| value.title.as_deref()),
-                    cue.and_then(|value| value.performer.as_deref()),
-                    cue.and_then(|value| value.album.as_deref()),
-                    cue.map(|value| value.start_ms.min(i64::MAX as u64) as i64),
-                    cue.and_then(|value| value.end_ms)
-                        .map(|value| value.min(i64::MAX as u64) as i64),
-                ],
-            )
+        )
+        .map_err(query_error)?;
+    for (offset, item) in items.iter().enumerate() {
+        let display_name = item.source.display_name();
+        let cue = item.source.cue.as_ref();
+        insert
+            .execute(params![
+                playlist_id,
+                item.source.path.to_string_lossy(),
+                display_name,
+                start_position + offset as i64,
+                item.folder_root,
+                cue.map(|value| value.cue_path.to_string_lossy().into_owned()),
+                cue.map(|value| i64::from(value.track_number)),
+                cue.and_then(|value| value.title.as_deref()),
+                cue.and_then(|value| value.performer.as_deref()),
+                cue.and_then(|value| value.album.as_deref()),
+                cue.map(|value| value.start_ms.min(i64::MAX as u64) as i64),
+                cue.and_then(|value| value.end_ms)
+                    .map(|value| value.min(i64::MAX as u64) as i64),
+            ])
             .map_err(query_error)?;
     }
     Ok(())
@@ -824,22 +726,24 @@ fn playlist_item_count(connection: &Connection, playlist_id: i64) -> Result<i64,
 fn normalize_playlist_positions(connection: &Connection) -> Result<(), PersistenceError> {
     let ids = {
         let mut statement = connection
-            .prepare("SELECT id FROM playlists ORDER BY position, id")
+            .prepare("SELECT id, position FROM playlists ORDER BY position, id")
             .map_err(query_error)?;
         let rows = statement
-            .query_map([], |row| row.get::<_, i64>(0))
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
             .map_err(query_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(query_error)?;
         rows
     };
-    for (position, id) in ids.into_iter().enumerate() {
-        connection
-            .execute(
-                "UPDATE playlists SET position = ?1 WHERE id = ?2",
-                params![position as i64, id],
-            )
-            .map_err(query_error)?;
+    let mut update = connection
+        .prepare("UPDATE playlists SET position = ?1 WHERE id = ?2")
+        .map_err(query_error)?;
+    for (position, (id, previous)) in ids.into_iter().enumerate() {
+        if position as i64 != previous {
+            update
+                .execute(params![position as i64, id])
+                .map_err(query_error)?;
+        }
     }
     Ok(())
 }
@@ -851,24 +755,28 @@ fn normalize_item_positions(
     let ids = {
         let mut statement = connection
             .prepare(
-                "SELECT id FROM playlist_items
+                "SELECT id, position FROM playlist_items
                  WHERE playlist_id = ?1 ORDER BY position, id",
             )
             .map_err(query_error)?;
         let rows = statement
-            .query_map(params![playlist_id], |row| row.get::<_, i64>(0))
+            .query_map(params![playlist_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
             .map_err(query_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(query_error)?;
         rows
     };
-    for (position, id) in ids.into_iter().enumerate() {
-        connection
-            .execute(
-                "UPDATE playlist_items SET position = ?1 WHERE id = ?2",
-                params![position as i64, id],
-            )
-            .map_err(query_error)?;
+    let mut update = connection
+        .prepare("UPDATE playlist_items SET position = ?1 WHERE id = ?2")
+        .map_err(query_error)?;
+    for (position, (id, previous)) in ids.into_iter().enumerate() {
+        if position as i64 != previous {
+            update
+                .execute(params![position as i64, id])
+                .map_err(query_error)?;
+        }
     }
     Ok(())
 }
@@ -1017,305 +925,40 @@ mod tests {
     }
 
     #[test]
-    fn migrates_released_v6_playlists_before_adding_cue_tracks() {
-        let connection = Connection::open_in_memory().expect("open v6 database");
-        connection
-            .execute_batch(
-                "CREATE TABLE playlists (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   name TEXT NOT NULL UNIQUE,
-                   position INTEGER NOT NULL,
-                   created_at INTEGER NOT NULL,
-                   updated_at INTEGER NOT NULL
-                 );
-                 CREATE TABLE playlist_items (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-                   path TEXT NOT NULL,
-                   display_name TEXT NOT NULL,
-                   position INTEGER NOT NULL,
-                   folder_root TEXT
-                 );
-                 CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 INSERT INTO playlists VALUES (1, 'Existing', 0, 1, 1);
-                 INSERT INTO playlist_items VALUES
-                   (1, 1, 'C:\\Music\\track.flac', 'track.flac', 0, 'C:\\Music');
-                 PRAGMA user_version = 6;",
-            )
-            .expect("create v6 schema");
-        migrate_for_test(&connection);
-        let service = PersistenceService {
-            connection: Mutex::new(connection),
-        };
-        let items = service.list_playlist_items(1).expect("read migrated items");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].folder_root.as_deref(), Some("C:\\Music"));
-        assert_eq!(items[0].cue, None);
-    }
-
-    #[test]
-    fn migrates_v2_without_losing_playlists() {
-        let connection = Connection::open_in_memory().expect("open legacy database");
-        connection
-            .execute_batch(
-                "CREATE TABLE playlists (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   name TEXT NOT NULL UNIQUE,
-                   created_at INTEGER NOT NULL,
-                   updated_at INTEGER NOT NULL
-                 );
-                 CREATE TABLE playlist_items (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-                   path TEXT NOT NULL,
-                   display_name TEXT NOT NULL,
-                   position INTEGER NOT NULL
-                 );
-                 CREATE TABLE recent_plays (
-                   path TEXT PRIMARY KEY,
-                   display_name TEXT NOT NULL,
-                   last_played_at INTEGER NOT NULL,
-                   play_count INTEGER NOT NULL DEFAULT 0
-                 );
-                 CREATE TABLE managed_folders (
-                   id INTEGER PRIMARY KEY,
-                   path TEXT NOT NULL UNIQUE,
-                   last_scan_at INTEGER,
-                   scan_status TEXT NOT NULL
-                 );
-                 CREATE TABLE media_records (path TEXT PRIMARY KEY);
-                 INSERT INTO playlists (id, name, created_at, updated_at)
-                   VALUES (1, 'Older', 1, 10), (2, 'Newer', 2, 20);
-                 INSERT INTO playlist_items
-                   (playlist_id, path, display_name, position)
-                   VALUES (1, 'C:\\Music\\one.wav', 'one.wav', 0);
-                 INSERT INTO recent_plays
-                   (path, display_name, last_played_at, play_count)
-                   VALUES ('C:\\Music\\one.wav', 'one.wav', 30, 2);
-                 PRAGMA user_version = 2;",
-            )
-            .expect("create legacy schema");
-
-        migrate_for_test(&connection);
-
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .expect("read schema version");
-        assert_eq!(version, 7);
-        let service = PersistenceService {
-            connection: Mutex::new(connection),
-        };
-        let playlists = service.list_playlists().expect("list migrated playlists");
-        assert_eq!(
-            playlists
-                .iter()
-                .map(|playlist| (playlist.name.as_str(), playlist.position))
-                .collect::<Vec<_>>(),
-            vec![("Newer", 0), ("Older", 1)]
-        );
-        assert_eq!(
-            service
-                .list_playlist_items(1)
-                .expect("list migrated items")
-                .len(),
-            1
-        );
-        let connection = service.connection.lock().expect("lock database");
-        assert!(!table_exists(&connection, "managed_folders"));
-        assert!(!table_exists(&connection, "media_records"));
-        assert!(!table_exists(&connection, "recent_plays"));
-    }
-
-    #[test]
-    fn migrates_v4_by_dropping_only_recent_history() {
-        let connection = Connection::open_in_memory().expect("open v4 database");
-        connection
-            .execute_batch(
-                "CREATE TABLE playlists (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   name TEXT NOT NULL UNIQUE,
-                   position INTEGER NOT NULL,
-                   created_at INTEGER NOT NULL,
-                   updated_at INTEGER NOT NULL
-                 );
-                 CREATE INDEX idx_playlists_order ON playlists(position, id);
-                 CREATE TABLE playlist_items (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-                   path TEXT NOT NULL,
-                   display_name TEXT NOT NULL,
-                   position INTEGER NOT NULL
-                 );
-                 CREATE INDEX idx_playlist_items_order
-                   ON playlist_items(playlist_id, position, id);
-                 CREATE TABLE recent_plays (
-                   path TEXT PRIMARY KEY,
-                   display_name TEXT NOT NULL,
-                   last_played_at INTEGER NOT NULL,
-                   play_count INTEGER NOT NULL DEFAULT 0
-                 );
-                 CREATE TABLE app_state (
-                   key TEXT PRIMARY KEY,
-                   value TEXT NOT NULL
-                 );
-                 INSERT INTO playlists (id, name, position, created_at, updated_at)
-                   VALUES (1, 'Keep', 0, 1, 2);
-                 INSERT INTO playlist_items (id, playlist_id, path, display_name, position)
-                   VALUES (1, 1, 'C:\\Music\\keep.wav', 'keep.wav', 0);
-                 INSERT INTO recent_plays (path, display_name, last_played_at, play_count)
-                   VALUES ('C:\\Music\\drop.wav', 'drop.wav', 3, 1);
-                 INSERT INTO app_state (key, value) VALUES ('keep', 'value');
-                 PRAGMA user_version = 4;",
-            )
-            .expect("create v4 schema");
-
-        migrate_for_test(&connection);
-
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .expect("read schema version");
-        assert_eq!(version, 7);
-        assert!(!table_exists(&connection, "recent_plays"));
-        assert_eq!(
+    fn unsupported_versions_leave_existing_data_untouched() {
+        for version in [1, 2, 3, 4, 5, 6, 8] {
+            let connection = Connection::open_in_memory().unwrap();
             connection
-                .query_row("SELECT COUNT(*) FROM playlists", [], |row| row
-                    .get::<_, i64>(0))
-                .expect("playlist count"),
-            1
-        );
-        assert_eq!(
-            connection
-                .query_row("SELECT COUNT(*) FROM playlist_items", [], |row| row
-                    .get::<_, i64>(0))
-                .expect("playlist item count"),
-            1
-        );
-        assert_eq!(
-            connection
-                .query_row(
-                    "SELECT value FROM app_state WHERE key = 'keep'",
-                    [],
-                    |row| row.get::<_, String>(0)
+                .execute_batch(
+                    "CREATE TABLE playlists (id INTEGER); INSERT INTO playlists VALUES (42);",
                 )
-                .expect("app state"),
-            "value"
-        );
+                .unwrap();
+            connection
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            assert!(matches!(
+                migrate(&connection),
+                Err(PersistenceError::Migration(_))
+            ));
+            let saved: i64 = connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(saved, version);
+            let id: i64 = connection
+                .query_row("SELECT id FROM playlists", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(id, 42);
+        }
     }
 
     #[test]
-    fn migrates_v5_with_flat_items_and_persists_new_folder_roots() {
-        let connection = Connection::open_in_memory().expect("open v5 database");
-        connection
-            .execute_batch(
-                "CREATE TABLE playlists (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   name TEXT NOT NULL UNIQUE,
-                   position INTEGER NOT NULL,
-                   created_at INTEGER NOT NULL,
-                   updated_at INTEGER NOT NULL
-                 );
-                 CREATE INDEX idx_playlists_order ON playlists(position, id);
-                 CREATE TABLE playlist_items (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-                   path TEXT NOT NULL,
-                   display_name TEXT NOT NULL,
-                   position INTEGER NOT NULL
-                 );
-                 CREATE INDEX idx_playlist_items_order
-                   ON playlist_items(playlist_id, position, id);
-                 CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 INSERT INTO playlists (id, name, position, created_at, updated_at)
-                   VALUES (1, 'Keep', 0, 1, 2);
-                 INSERT INTO playlist_items (id, playlist_id, path, display_name, position)
-                   VALUES (1, 1, 'C:\\Music\\flat.wav', 'flat.wav', 0);
-                 PRAGMA user_version = 5;",
-            )
-            .expect("create v5 schema");
-
-        migrate_for_test(&connection);
-        let service = PersistenceService {
-            connection: Mutex::new(connection),
-        };
-        let migrated = service.list_playlist_items(1).expect("list migrated items");
-        assert_eq!(migrated[0].folder_root, None);
-
-        let added = service
-            .add_playlist_items(
-                1,
-                &[PlaylistItemInput {
-                    source: MediaSource::file("C:\\Music\\Album\\nested.flac".into()),
-                    folder_root: Some("C:\\Music\\Album".to_owned()),
-                }],
-                None,
-            )
-            .expect("add folder item");
-        assert_eq!(added[1].folder_root.as_deref(), Some("C:\\Music\\Album"));
-    }
-
-    #[test]
-    fn migrates_v3_by_adding_app_state_and_preserving_playlists() {
-        let connection = Connection::open_in_memory().expect("open v3 database");
-        connection
-            .execute_batch(
-                "CREATE TABLE playlists (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   name TEXT NOT NULL UNIQUE,
-                   position INTEGER NOT NULL,
-                   created_at INTEGER NOT NULL,
-                   updated_at INTEGER NOT NULL
-                 );
-                 CREATE INDEX idx_playlists_order ON playlists(position, id);
-                 CREATE TABLE playlist_items (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-                   path TEXT NOT NULL,
-                   display_name TEXT NOT NULL,
-                   position INTEGER NOT NULL
-                 );
-                 CREATE INDEX idx_playlist_items_order
-                   ON playlist_items(playlist_id, position, id);
-                 CREATE TABLE recent_plays (
-                   path TEXT PRIMARY KEY,
-                   display_name TEXT NOT NULL,
-                   last_played_at INTEGER NOT NULL,
-                   play_count INTEGER NOT NULL DEFAULT 0
-                 );
-                 INSERT INTO playlists (id, name, position, created_at, updated_at)
-                   VALUES (1, 'Keep v3', 0, 1, 2);
-                 INSERT INTO playlist_items (id, playlist_id, path, display_name, position)
-                   VALUES (1, 1, 'C:\\Music\\v3.wav', 'v3.wav', 0);
-                 INSERT INTO recent_plays (path, display_name, last_played_at, play_count)
-                   VALUES ('C:\\Music\\drop.wav', 'drop.wav', 3, 1);
-                 PRAGMA user_version = 3;",
-            )
-            .expect("create v3 schema");
-
-        migrate_for_test(&connection);
-
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .expect("read schema version");
-        assert_eq!(version, 7);
-        assert!(table_exists(&connection, "app_state"));
-        assert!(!table_exists(&connection, "recent_plays"));
-        assert_eq!(
-            connection
-                .query_row("SELECT name FROM playlists WHERE id = 1", [], |row| row
-                    .get::<_, String>(
-                    0
-                ))
-                .expect("playlist name"),
-            "Keep v3"
-        );
-        assert_eq!(
-            connection
-                .query_row("SELECT path FROM playlist_items WHERE id = 1", [], |row| {
-                    row.get::<_, String>(0)
-                })
-                .expect("playlist item path"),
-            "C:\\Music\\v3.wav"
-        );
+    fn current_schema_can_be_reopened() {
+        let connection = Connection::open_in_memory().unwrap();
+        migrate(&connection).unwrap();
+        migrate(&connection).unwrap();
+        for table in ["playlists", "playlist_items", "app_state"] {
+            assert!(table_exists(&connection, table));
+        }
     }
 
     #[test]

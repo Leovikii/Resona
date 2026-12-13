@@ -153,6 +153,11 @@ export function PlaylistTrackList({
   useLayoutEffect(() => {
     if (!locateRequest || handledLocateRequestRef.current === locateRequest.id) return;
     const item = items.find((candidate) => sameLogicalTrack(candidate, locateRequest));
+    if (!item) {
+      handledLocateRequestRef.current = locateRequest.id;
+      onLocateHandled(locateRequest.id);
+      return;
+    }
     const viewport = scrollViewportRef.current;
     const row = item
       ? reorder.listRef.current?.querySelector<HTMLElement>(`[data-track-id="${item.id}"]`)
@@ -164,7 +169,7 @@ export function PlaylistTrackList({
       + rowBounds.top
       - viewportBounds.top
       - (viewportBounds.height - rowBounds.height) / 2;
-    viewport.scrollTo({ behavior: "smooth", top: Math.max(0, top) });
+    viewport.scrollTo({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", top: Math.max(0, top) });
     row.focus({ preventScroll: true });
     handledLocateRequestRef.current = locateRequest.id;
     onLocateHandled(locateRequest.id);
@@ -182,7 +187,9 @@ export function PlaylistTrackList({
       const anchorIndex = items.findIndex((item) => item.id === anchor);
       if (anchorIndex >= 0) {
         const [start, end] = [anchorIndex, itemIndex].sort((left, right) => left - right);
-        setSelected(new Set(items.slice(start, end + 1).map((item) => item.id)));
+        setSelected(new Set(items.slice(start, end + 1)
+          .filter((item) => playlistTrackFolderPaths(item).every((path) => expandedFolders.has(path)))
+          .map((item) => item.id)));
         return;
       }
     }
@@ -198,7 +205,7 @@ export function PlaylistTrackList({
     }
     setSelected(new Set([itemId]));
     setAnchor(itemId);
-  }, [anchor, items]);
+  }, [anchor, expandedFolders, items]);
 
   const openTrackMenu = useCallback((_event: React.MouseEvent, itemId: number) => {
     if (!selected.has(itemId)) {
@@ -313,6 +320,9 @@ export function PlaylistTrackList({
       </div>
       <div
         className="playlist-track-list saved-track-list"
+        role="listbox"
+        aria-multiselectable="true"
+        aria-label={t("common.tracks", { count: items.length })}
         data-external-drag={externalInsertionPosition !== null || undefined}
         data-internal-drag={reorder.draggedId !== null || undefined}
         ref={reorder.listRef}

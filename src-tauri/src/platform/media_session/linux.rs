@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::VecDeque;
+use super::{remove_cached, ArtworkFileCache};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -82,14 +82,12 @@ impl MediaSessionAdapter {
                                     .extension()
                                     .is_some_and(|extension| extension == "png")
                                 {
-                                    if let Err(error) = std::fs::remove_file(entry.path()) {
-                                        log::warn!("MPRIS stale artwork cleanup: {error}");
-                                    }
+                                    remove_cached(&entry.path());
                                 }
                             }
                         }
                         let mut last_metadata = None;
-                        let mut artwork_files = VecDeque::new();
+                        let mut artwork_files = ArtworkFileCache::default();
                         let mut timeline: Option<(PlaybackSnapshot, Instant)> = None;
                         loop {
                             gtk::glib::timeout_future(Duration::from_millis(100)).await;
@@ -159,10 +157,8 @@ impl MediaSessionAdapter {
                             }
                         }
                         task.abort();
-                        for file in artwork_files {
-                            if let Err(error) = std::fs::remove_file(file) {
-                                log::warn!("MPRIS artwork cleanup: {error}");
-                            }
+                        for file in artwork_files.paths {
+                            remove_cached(&file);
                         }
                         Ok(())
                     })
@@ -333,7 +329,7 @@ async fn sync(
     projection: &NativePlaybackSnapshot,
     placeholder: &str,
     cache: &Path,
-    files: &mut VecDeque<PathBuf>,
+    files: &mut ArtworkFileCache,
     last: &mut Option<MetadataKey>,
 ) -> mpris_server::zbus::Result<()> {
     let snapshot = &projection.playback;
@@ -424,21 +420,9 @@ fn file_url(path: &Path) -> Result<String, String> {
 fn materialize_artwork(
     cache: &Path,
     artwork: &crate::metadata::Artwork,
-    files: &mut VecDeque<PathBuf>,
+    files: &mut ArtworkFileCache,
 ) -> Result<String, String> {
-    std::fs::create_dir_all(cache).map_err(|error| error.to_string())?;
-    let path = cache.join(format!("{}.png", artwork.fingerprint_hex()));
-    if !path.is_file() {
-        std::fs::write(&path, artwork.encoded.as_ref()).map_err(|error| error.to_string())?;
-    }
-    files.retain(|file| file != &path);
-    files.push_back(path.clone());
-    while files.len() > 16 {
-        if let Some(file) = files.pop_front() {
-            std::fs::remove_file(file).map_err(|error| error.to_string())?;
-        }
-    }
-    file_url(&path)
+    file_url(&files.materialize(cache, artwork)?)
 }
 
 #[cfg(test)]

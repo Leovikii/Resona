@@ -212,67 +212,88 @@ impl MediaImportService {
             return self.snapshot();
         }
         let mut state = self.state.lock().map_err(|_| state_poisoned())?;
-        let mut positions = item_ids
-            .iter()
-            .map(|item_id| {
-                state
-                    .item_ids
-                    .iter()
-                    .position(|candidate| candidate == item_id)
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                PlaybackFailure::task_failed("default playlist item not found".to_owned())
-            })?;
-        positions.sort_unstable();
-        positions.dedup();
-        if positions.len() != item_ids.len() {
+        self.remove_locked(&mut state, item_ids)
+    }
+
+    fn remove_locked(
+        &self,
+        state: &mut DefaultPlaylistState,
+        item_ids: &[u64],
+    ) -> Result<DefaultPlaylistSnapshot, PlaybackFailure> {
+        let removed: HashSet<_> = item_ids.iter().copied().collect();
+        if removed.len() != item_ids.len() {
             return Err(PlaybackFailure::task_failed(
                 "default playlist item selection contains duplicates".to_owned(),
             ));
         }
-        let previous_sources = state.sources.clone();
+        if state.item_ids.len() != state.sources.len()
+            || state.item_ids.len() != state.folder_roots.len()
+        {
+            return Err(PlaybackFailure::task_failed(
+                "default playlist is inconsistent".to_owned(),
+            ));
+        }
+        let positions: Vec<_> = state
+            .item_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| removed.contains(id).then_some(i))
+            .collect();
+        if positions.len() != removed.len() {
+            return Err(PlaybackFailure::task_failed(
+                "default playlist item not found".to_owned(),
+            ));
+        }
         if state.active_playlist == Some(ActivePlaylistSnapshot::default_playlist()) {
-            let queue = self.engine.snapshot().map_err(|error| error.failure())?;
-            if !queue_sources_match(&queue, &previous_sources) {
-                return Err(sequence_mismatch());
-            }
-            for position in positions.iter().rev() {
-                let queue_item = queue.queue.get(*position).ok_or_else(sequence_mismatch)?;
-                self.engine
-                    .remove_queue_item(queue_item.id)
-                    .map_err(|error| error.failure())?;
-            }
+            self.remove_queue_positions(&state.sources, &positions)?;
         }
-        for position in positions.iter().rev() {
-            state.sources.remove(*position);
-            state.folder_roots.remove(*position);
-            state.item_ids.remove(*position);
-        }
+        state.selected_index =
+            state
+                .selected_index
+                .and_then(|index| match positions.binary_search(&index) {
+                    Ok(_) => None,
+                    Err(before) => Some(index - before),
+                });
+        let mut ids = state.item_ids.iter();
+        state
+            .sources
+            .retain(|_| !removed.contains(ids.next().unwrap()));
+        let mut ids = state.item_ids.iter();
+        state
+            .folder_roots
+            .retain(|_| !removed.contains(ids.next().unwrap()));
+        state.item_ids.retain(|id| !removed.contains(id));
         state.revision = state.revision.wrapping_add(1).max(1);
         state.source_directory = common_parent(&state.sources);
-        state.selected_index = state.selected_index.and_then(|selected| {
-            if positions.binary_search(&selected).is_ok() {
-                None
-            } else {
-                Some(
-                    selected
-                        - positions
-                            .iter()
-                            .filter(|position| **position < selected)
-                            .count(),
-                )
-            }
-        });
-        Ok(snapshot_from_state(&state))
+        Ok(snapshot_from_state(state))
+    }
+
+    fn remove_queue_positions(
+        &self,
+        previous: &[MediaSource],
+        positions: &[usize],
+    ) -> Result<PlaybackSnapshot, PlaybackFailure> {
+        let queue = self.engine.snapshot().map_err(|error| error.failure())?;
+        if !queue_sources_match(&queue, previous) {
+            return Err(sequence_mismatch());
+        }
+        let ids = positions
+            .iter()
+            .map(|&index| queue.queue.get(index).map(|item| item.id))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(sequence_mismatch)?;
+        self.engine
+            .remove_queue_items(ids)
+            .map_err(|error| error.failure())
     }
 
     pub fn clear_default_playlist(&self) -> Result<DefaultPlaylistSnapshot, PlaybackFailure> {
-        let item_ids = {
-            let state = self.state.lock().map_err(|_| state_poisoned())?;
-            state.item_ids.clone()
-        };
-        self.remove_items(&item_ids)
+        let mut state = self.state.lock().map_err(|_| state_poisoned())?;
+        if state.item_ids.is_empty() {
+            return Ok(snapshot_from_state(&state));
+        }
+        let ids = state.item_ids.clone();
+        self.remove_locked(&mut state, &ids)
     }
 
     pub fn move_item(
@@ -374,55 +395,18 @@ impl MediaImportService {
         Ok(Some(playback))
     }
 
-    pub fn sync_user_remove(
+    fn sync_user_remove_many(
         &self,
         playlist_id: i64,
         previous_sources: &[MediaSource],
-        next_sources: &[MediaSource],
+        positions: Vec<usize>,
     ) -> Result<Option<PlaybackSnapshot>, PlaybackFailure> {
         let state = self.state.lock().map_err(|_| state_poisoned())?;
         if state.active_playlist != Some(ActivePlaylistSnapshot::user_playlist(playlist_id)) {
             return Ok(None);
         }
-        let queue = self.engine.snapshot().map_err(|error| error.failure())?;
-        if !queue_sources_match(&queue, previous_sources) {
-            return Err(sequence_mismatch());
-        }
-        let position =
-            removed_position(previous_sources, next_sources).ok_or_else(sequence_mismatch)?;
-        let queue_item = queue.queue.get(position).ok_or_else(sequence_mismatch)?;
-        self.engine
-            .remove_queue_item(queue_item.id)
+        self.remove_queue_positions(previous_sources, &positions)
             .map(Some)
-            .map_err(|error| error.failure())
-    }
-
-    pub fn sync_user_remove_many(
-        &self,
-        playlist_id: i64,
-        previous_sources: &[MediaSource],
-        next_sources: &[MediaSource],
-    ) -> Result<Option<PlaybackSnapshot>, PlaybackFailure> {
-        let state = self.state.lock().map_err(|_| state_poisoned())?;
-        if state.active_playlist != Some(ActivePlaylistSnapshot::user_playlist(playlist_id)) {
-            return Ok(None);
-        }
-        let queue = self.engine.snapshot().map_err(|error| error.failure())?;
-        if !queue_sources_match(&queue, previous_sources) {
-            return Err(sequence_mismatch());
-        }
-        let positions =
-            removed_positions(previous_sources, next_sources).ok_or_else(sequence_mismatch)?;
-        let mut playback = None;
-        for position in positions.into_iter().rev() {
-            let queue_item = queue.queue.get(position).ok_or_else(sequence_mismatch)?;
-            playback = Some(
-                self.engine
-                    .remove_queue_item(queue_item.id)
-                    .map_err(|error| error.failure())?,
-            );
-        }
-        Ok(playback)
     }
 
     pub fn sync_user_move(
@@ -555,12 +539,10 @@ impl MediaImportService {
             let items = database
                 .remove_playlist_item(playlist_id, item_id)
                 .map_err(|error| error.failure())?;
-            self.sync_user_remove(
-                playlist_id,
-                &playlist_paths(&previous),
-                &playlist_paths(&items),
-            )
-            .map_err(playlist_sync_failure)?;
+            let position = previous.iter().position(|item| item.id == item_id);
+            let position = position.ok_or_else(|| playlist_sync_failure(sequence_mismatch()))?;
+            self.sync_user_remove_many(playlist_id, &playlist_paths(&previous), vec![position])
+                .map_err(playlist_sync_failure)?;
             Ok(items)
         })
     }
@@ -578,12 +560,14 @@ impl MediaImportService {
             let items = database
                 .remove_playlist_items(playlist_id, &item_ids)
                 .map_err(|error| error.failure())?;
-            self.sync_user_remove_many(
-                playlist_id,
-                &playlist_paths(&previous),
-                &playlist_paths(&items),
-            )
-            .map_err(playlist_sync_failure)?;
+            let removed: HashSet<_> = item_ids.into_iter().collect();
+            let positions = previous
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| removed.contains(&item.id).then_some(index))
+                .collect();
+            self.sync_user_remove_many(playlist_id, &playlist_paths(&previous), positions)
+                .map_err(playlist_sync_failure)?;
             Ok(items)
         })
     }
@@ -603,7 +587,7 @@ impl MediaImportService {
             self.sync_user_remove_many(
                 playlist_id,
                 &playlist_paths(&previous),
-                &playlist_paths(&items),
+                (0..previous.len()).collect(),
             )
             .map_err(playlist_sync_failure)?;
             Ok(items)
@@ -816,35 +800,6 @@ fn inserted_segment<'a>(
         .then_some((prefix, &next[prefix..prefix + added_count]))
 }
 
-fn removed_position(previous: &[MediaSource], next: &[MediaSource]) -> Option<usize> {
-    if previous.len() != next.len().saturating_add(1) {
-        return None;
-    }
-    let prefix = previous
-        .iter()
-        .zip(next)
-        .take_while(|(left, right)| left == right)
-        .count();
-    (previous[prefix + 1..] == next[prefix..]).then_some(prefix)
-}
-
-fn removed_positions(previous: &[MediaSource], next: &[MediaSource]) -> Option<Vec<usize>> {
-    if next.len() > previous.len() {
-        return None;
-    }
-    let mut retained = next.iter();
-    let mut expected = retained.next();
-    let mut removed = Vec::new();
-    for (index, path) in previous.iter().enumerate() {
-        if expected == Some(path) {
-            expected = retained.next();
-        } else {
-            removed.push(index);
-        }
-    }
-    expected.is_none().then_some(removed)
-}
-
 fn snapshot_from_state(state: &DefaultPlaylistState) -> DefaultPlaylistSnapshot {
     DefaultPlaylistSnapshot {
         revision: state.revision,
@@ -967,6 +922,45 @@ mod tests {
             .unwrap();
         assert!(service.take_external_result().is_err());
         assert!(service.take_external_result().unwrap().is_none());
+    }
+
+    #[test]
+    fn deleting_duplicate_tracks_preserves_the_other_queue_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = PersistenceService::open(&directory.path().join("lists.sqlite")).unwrap();
+        let path = directory.path().join("duplicate.wav");
+        File::create(&path).unwrap();
+        let inputs = [(); 4].map(|_| crate::persistence::PlaylistItemInput {
+            source: MediaSource::file(path.clone()),
+            folder_root: None,
+        });
+        let list = database
+            .create_playlist_with_items("duplicates", &inputs, None, false)
+            .unwrap();
+        let id = list.playlist.id;
+        let engine = Arc::new(RodioPlaybackEngine::new());
+        let initial = engine
+            .restore_session(crate::playback::RestoredPlaybackSession {
+                paths: vec![path; 4],
+                current_path: None,
+                position_ms: 0,
+                volume: 1.0,
+                playback_mode: crate::playback::PlaybackMode::Sequential,
+            })
+            .unwrap();
+        let service = MediaImportService::new(Arc::clone(&engine));
+        service.state.lock().unwrap().active_playlist =
+            Some(ActivePlaylistSnapshot::user_playlist(id));
+        service
+            .remove_user_playlist_item(&database, id, list.items[0].id)
+            .unwrap();
+        assert_eq!(engine.snapshot().unwrap().queue[0].id, initial.queue[1].id);
+        service
+            .remove_user_playlist_items(&database, id, vec![list.items[3].id, list.items[1].id])
+            .unwrap();
+        let remaining = engine.snapshot().unwrap().queue;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, initial.queue[2].id);
     }
 
     #[test]
@@ -1243,17 +1237,14 @@ mod tests {
             )
             .expect("move active item");
         service
-            .sync_user_remove(
+            .sync_user_remove_many(
                 7,
                 &[
                     MediaSource::file(second.clone()),
                     MediaSource::file(first.clone()),
                     MediaSource::file(inserted.clone()),
                 ],
-                &[
-                    MediaSource::file(second.clone()),
-                    MediaSource::file(inserted.clone()),
-                ],
+                vec![1],
             )
             .expect("remove active item");
 

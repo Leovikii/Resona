@@ -34,9 +34,21 @@ export function usePlaybackShortcuts(options: {
     const blocked = () => optionsRef.current.blocked || isAudioDialogOpen()
       || document.visibilityState !== "visible" || !document.hasFocus()
       || [...document.querySelectorAll('[aria-modal="true"],[role="menu"],[role="dialog"]')].some((element) => element.getClientRects().length > 0);
+    // Mantine handles arrows during capture. Intercept only horizontal seeks here.
+    const progressKey = (event: KeyboardEvent) => {
+      if (!(event.target instanceof Element) || !event.target.closest(".player-progress")) return;
+      const action = playbackControlForKey(event);
+      if ((action !== "seek_forward" && action !== "seek_backward") || blocked()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      queue.push(action, event.repeat);
+    };
     const down = (event: KeyboardEvent) => {
       const action = playbackControlForKey(event);
-      if (!action || blocked() || event.composedPath().some((node) => node instanceof Element && node.matches(interactiveSelector))) return;
+      if (!action || blocked()) return;
+      const trackArrow = action !== "toggle" && event.target instanceof Element
+        && event.target.matches('.saved-track-row[role="option"]');
+      if (!trackArrow && event.composedPath().some((node) => node instanceof Element && node.matches(interactiveSelector))) return;
       event.preventDefault();
       queue.push(action, event.repeat);
     };
@@ -45,12 +57,14 @@ export function usePlaybackShortcuts(options: {
       if (action) queue.release(action);
     };
     const clear = () => queue.clear();
+    window.addEventListener("keydown", progressKey, true);
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
     window.addEventListener("blur", clear);
     document.addEventListener("visibilitychange", clear);
     return () => {
       queue.dispose();
+      window.removeEventListener("keydown", progressKey, true);
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
       window.removeEventListener("blur", clear);
