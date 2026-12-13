@@ -46,10 +46,15 @@ export function mergeLyricsSnapshot(
 ): LyricsSnapshot {
   const sameDocument = current.revision === incoming.revision
     && current.audioPath === incoming.audioPath;
-  return {
-    ...incoming,
-    document: incoming.document ?? (sameDocument ? current.document : null),
-  };
+  const document = incoming.document ?? (sameDocument ? current.document : null);
+  if (sameDocument && current.document === document
+    && current.status === incoming.status
+    && current.activeLineIndex === incoming.activeLineIndex
+    && current.error?.code === incoming.error?.code
+    && current.error?.message === incoming.error?.message) {
+    return current;
+  }
+  return { ...incoming, document };
 }
 
 export type PreviewLyricsFixture = "empty" | "long-latin" | "long-zh" | "short" | "two-lines";
