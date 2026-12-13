@@ -375,24 +375,20 @@ pub fn run() {
                                     std::thread::sleep(std::time::Duration::from_millis(100));
                                     continue;
                                 };
-                                let resource_dir = app_handle.path().resource_dir();
-                                let artwork_placeholder_path = resource_dir
-                                    .as_ref()
-                                    .map(|directory| {
-                                        directory.join("icons").join("default-artwork.png")
-                                    })
-                                    .unwrap_or_else(|_| {
-                                        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                                            .join("icons")
-                                            .join("default-artwork.png")
-                                    });
-                                let artwork_cache_dir = app_handle
-                                    .path()
-                                    .app_cache_dir()
-                                    .unwrap_or_else(|_| {
-                                        std::env::temp_dir().join("Resona")
-                                    })
-                                    .join("smtc-artwork");
+                                let cache = app_handle.path().app_cache_dir().unwrap_or_else(|error| {
+                                    log::warn!("Media cache path unavailable: {error}");
+                                    std::env::temp_dir().join("Resona")
+                                });
+                                let resource_dir = app_handle.path().resource_dir().map(|dir| {
+                                    platform::taskbar::media_resources(dir.clone(), &cache)
+                                        .unwrap_or_else(|error| {
+                                            log::warn!("Embedded media resources unavailable: {error}");
+                                            dir
+                                        })
+                                });
+                                let artwork_placeholder_path = resource_dir.as_ref()
+                                    .unwrap_or(&cache).join("icons/default-artwork.png");
+                                let artwork_cache_dir = cache.join("smtc-artwork");
                                 match platform::media_session::MediaSessionAdapter::start(
                                     hwnd.0 as isize,
                                     Arc::clone(&playback),

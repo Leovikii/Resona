@@ -426,36 +426,62 @@ mod windows_impl {
         next: OwnedIcon,
     }
 
+    // SMTC and LoadImageW need file paths even in a standalone build.
+    pub(crate) fn media_resources(bundled: PathBuf, cache: &Path) -> std::io::Result<PathBuf> {
+        const ASSETS: &[(&str, &[u8])] = &[
+            (
+                "default-artwork.png",
+                include_bytes!("../../icons/default-artwork.png"),
+            ),
+            (
+                "taskbar-previous.ico",
+                include_bytes!("../../icons/taskbar-previous.ico"),
+            ),
+            (
+                "taskbar-play.ico",
+                include_bytes!("../../icons/taskbar-play.ico"),
+            ),
+            (
+                "taskbar-pause.ico",
+                include_bytes!("../../icons/taskbar-pause.ico"),
+            ),
+            (
+                "taskbar-next.ico",
+                include_bytes!("../../icons/taskbar-next.ico"),
+            ),
+        ];
+        if ASSETS
+            .iter()
+            .all(|(name, _)| bundled.join("icons").join(name).is_file())
+        {
+            return Ok(bundled);
+        }
+        let root = cache.join("media-resources");
+        for &(name, bytes) in ASSETS {
+            let file = root.join("icons").join(name);
+            if !std::fs::metadata(&file).is_ok_and(|m| m.len() == bytes.len() as u64)
+                || std::fs::read(&file).as_deref().ok() != Some(bytes)
+            {
+                crate::stored_state::write(&file, bytes)?;
+            }
+        }
+        Ok(root)
+    }
+
     impl TaskbarIcons {
         fn load(resource_dir: &Path) -> Result<Self, String> {
-            let development_icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("icons");
-            let resolve = |name: &str| {
-                let bundled = resource_dir.join("icons").join(name);
-                if bundled.is_file() {
-                    bundled
-                } else {
-                    development_icons.join(name)
-                }
-            };
+            let icons = resource_dir.join("icons");
             Ok(Self {
-                previous: load_icon(&resolve("taskbar-previous.ico"))?,
-                play: load_icon(&resolve("taskbar-play.ico"))?,
-                pause: load_icon(&resolve("taskbar-pause.ico"))?,
-                next: load_icon(&resolve("taskbar-next.ico"))?,
+                previous: load_icon(&icons.join("taskbar-previous.ico"))?,
+                play: load_icon(&icons.join("taskbar-play.ico"))?,
+                pause: load_icon(&icons.join("taskbar-pause.ico"))?,
+                next: load_icon(&icons.join("taskbar-next.ico"))?,
             })
         }
     }
 
     fn load_placeholder(resource_dir: &Path) -> Result<Arc<Artwork>, String> {
-        let bundled = resource_dir.join("icons").join("default-artwork.png");
-        let path = if bundled.is_file() {
-            bundled
-        } else {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("icons")
-                .join("default-artwork.png")
-        };
-        read_artwork_file(&path)
+        read_artwork_file(&resource_dir.join("icons/default-artwork.png"))
             .map_err(|error| format!("failed to load taskbar artwork placeholder: {error}"))
     }
 
@@ -806,6 +832,19 @@ mod windows_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn standalone_media_resources_load_and_repair_cached_files() {
+            let temp = tempfile::tempdir().unwrap();
+            let resolve = || media_resources(temp.path().join("empty"), temp.path()).unwrap();
+            let root = resolve();
+            let icon = root.join("icons/taskbar-play.ico");
+            std::fs::write(&icon, b"bad").unwrap();
+            TaskbarIcons::load(&resolve()).unwrap();
+            load_placeholder(&root).unwrap();
+            assert_eq!(media_resources(root.clone(), temp.path()).unwrap(), root);
+        }
+
         fn snapshot() -> PlaybackSnapshot {
             PlaybackSnapshot {
                 status: PlaybackStatus::Playing,
@@ -868,5 +907,7 @@ mod windows_impl {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) use windows_impl::media_resources;
 #[cfg(target_os = "windows")]
 pub use windows_impl::TaskbarAdapter;
