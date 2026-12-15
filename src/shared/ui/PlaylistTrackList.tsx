@@ -23,7 +23,7 @@ import { AppContextMenu, type AppContextMenuItem } from "./AppContextMenu";
 import {
   buildPlaylistTree,
   playlistFolderPaths,
-  playlistDurationSummary,
+  playlistDurationIndex,
   playlistRootPaths,
   playlistTrackFolderPaths,
   playlistTrackDuration,
@@ -43,6 +43,7 @@ export interface PlaylistTrackListItem {
 }
 
 export interface PlaylistTrackLocateRequest {
+  position: number;
   id: number;
   path: string;
   cue?: import("../model/library").CueTrackSource | null;
@@ -50,8 +51,7 @@ export interface PlaylistTrackLocateRequest {
 
 interface PlaylistTrackListProps {
   busy: boolean;
-  currentPath: string | null;
-  currentCue?: import("../model/library").CueTrackSource | null;
+  currentPosition: number;
   externalInsertionPosition: number | null;
   folderState: PlaylistFolderState | undefined;
   items: PlaylistTrackListItem[];
@@ -72,8 +72,7 @@ interface PlaylistTrackListProps {
 
 export function PlaylistTrackList({
   busy,
-  currentPath,
-  currentCue,
+  currentPosition,
   externalInsertionPosition,
   folderState,
   items,
@@ -96,6 +95,7 @@ export function PlaylistTrackList({
   const [anchor, setAnchor] = useState<number | null>(null);
   const [contextTrackId, setContextTrackId] = useState<number | null>(null);
   const handledLocateRequestRef = useRef<number | null>(null);
+  const durationFor = useMemo(() => playlistDurationIndex(items, summaries), [items, summaries]);
   const tree = useMemo(() => buildPlaylistTree(items), [items]);
   const rootPaths = useMemo(() => playlistRootPaths(items), [items]);
   const folderPaths = useMemo(() => playlistFolderPaths(tree), [tree]);
@@ -138,7 +138,8 @@ export function PlaylistTrackList({
 
   useEffect(() => {
     if (!locateRequest) return;
-    const item = items.find((candidate) => sameLogicalTrack(candidate, locateRequest));
+    const candidate = items[locateRequest.position];
+    const item = candidate && sameLogicalTrack(candidate, locateRequest) ? candidate : null;
     if (!item) return;
     const expanded = new Set(resolvedFolderState.expandedPaths);
     const ancestors = playlistTrackFolderPaths(item);
@@ -152,7 +153,8 @@ export function PlaylistTrackList({
 
   useLayoutEffect(() => {
     if (!locateRequest || handledLocateRequestRef.current === locateRequest.id) return;
-    const item = items.find((candidate) => sameLogicalTrack(candidate, locateRequest));
+    const candidate = items[locateRequest.position];
+    const item = candidate && sameLogicalTrack(candidate, locateRequest) ? candidate : null;
     if (!item) {
       handledLocateRequestRef.current = locateRequest.id;
       onLocateHandled(locateRequest.id);
@@ -312,7 +314,7 @@ export function PlaylistTrackList({
       >
       <div className="playlist-selection-actions">
         <Text c="dimmed" size="sm">
-          {t("common.tracks", { count: items.length })} · {formatAggregateDuration(playlistDurationSummary(items, summaries))}
+          {t("common.tracks", { count: items.length })} · {formatAggregateDuration(durationFor())}
         </Text>
         <div className="playlist-selection-buttons">
           <ActionIcon aria-label={t("library.deleteSelected")} color="red" disabled={busy || selectedIds.length === 0} onClick={removeSelected} variant="subtle"><Trash2 size={16} /></ActionIcon>
@@ -321,6 +323,18 @@ export function PlaylistTrackList({
       <div
         className="playlist-track-list saved-track-list"
         role="listbox"
+        onKeyDown={(event) => {
+          const key = event.key;
+          const step = event.ctrlKey && (key === "ArrowDown" || key === "ArrowUp");
+          if (!step && !["Home", "End", "PageUp", "PageDown"].includes(key)) return;
+          const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("[data-track-position]"));
+          const current = rows.indexOf(event.target as HTMLElement);
+          const offset = step ? 1 : 10;
+          const next = key === "Home" ? 0 : key === "End" ? rows.length - 1
+            : current + (key === "PageUp" || key === "ArrowUp" ? -offset : offset);
+          event.preventDefault();
+          rows[Math.max(0, Math.min(rows.length - 1, next))]?.focus();
+        }}
         aria-multiselectable="true"
         aria-label={t("common.tracks", { count: items.length })}
         data-external-drag={externalInsertionPosition !== null || undefined}
@@ -328,8 +342,8 @@ export function PlaylistTrackList({
         ref={reorder.listRef}
       >
         {renderTreeNodes(tree, 0, {
-          currentPath,
-          currentCue,
+          durationFor,
+          currentPosition,
           expandedFolders,
           externalInsertionPosition,
           items,
@@ -363,8 +377,8 @@ function arraysEqual(left: string[], right: string[]) {
 }
 
 interface TreeRenderContext {
-  currentPath: string | null;
-  currentCue?: import("../model/library").CueTrackSource | null;
+  durationFor: ReturnType<typeof playlistDurationIndex>;
+  currentPosition: number;
   expandedFolders: Set<string>;
   externalInsertionPosition: number | null;
   items: PlaylistTrackListItem[];
@@ -390,16 +404,12 @@ function renderTreeNodes(
       const insertionEdge = insertionPosition === node.startPosition
         ? "before"
         : insertionPosition === node.endPosition ? "after" : undefined;
-      const duration = playlistDurationSummary(
-        context.items,
-        context.summaries,
-        node.startPosition,
-        node.endPosition,
-      );
+      const duration = context.durationFor(node.startPosition, node.endPosition);
       return (
         <div className="playlist-folder-branch" key={node.id}>
           <Hint label={node.path}><UnstyledButton
             aria-expanded={open}
+            tabIndex={level === 0 && node === nodes[0] ? 0 : -1}
             className="playlist-folder-row"
             data-insertion-edge={insertionEdge}
             data-reorder-end-position={node.endPosition}
@@ -430,7 +440,7 @@ function renderTreeNodes(
     const { item, position } = node;
     const summary = context.summaries.get(item.path);
     const duration = playlistTrackDuration(item, summary);
-    const current = sameLogicalTrack(item, { path: context.currentPath ?? "", cue: context.currentCue });
+    const current = position === context.currentPosition;
     return <div className="saved-track-slot" key={item.id}>
           <div
             className="saved-track-gap"
@@ -451,7 +461,7 @@ function renderTreeNodes(
             onContextMenu={(event) => context.openTrackMenu(event, item.id)}
             onDoubleClick={() => context.onPlay(item.id)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") context.onPlay(item.id);
+              if (event.key === "Enter" && !event.repeat) context.onPlay(item.id);
               if (event.key === " " && !event.repeat) {
                 event.preventDefault();
                 context.selectTrack(event as unknown as React.MouseEvent, item.id);
@@ -466,7 +476,7 @@ function renderTreeNodes(
             onPointerUp={context.reorder.onPointerUp}
             role="option"
             style={{ "--playlist-tree-level": level } as React.CSSProperties}
-            tabIndex={0}
+            tabIndex={level === 0 && node === nodes[0] ? 0 : -1}
           >
             <span className="track-index">
               {current ? (

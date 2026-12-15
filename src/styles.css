@@ -1063,6 +1063,19 @@ input {
   animation: playlist-equalizer 760ms ease-in-out infinite alternate;
 }
 
+[data-playback="paused"] .playlist-playing-indicator i {
+  animation-play-state: paused;
+}
+
+.compression-tree [role="treeitem"]:focus-visible {
+  outline: none;
+}
+
+.compression-tree [role="treeitem"]:focus-visible > .compression-tree-row {
+  outline: 2px solid var(--resona-lavender);
+  outline-offset: -2px;
+}
+
 .playlist-playing-indicator i:nth-child(2) { animation-delay: 170ms; }
 .playlist-playing-indicator i:nth-child(3) { animation-delay: 330ms; }
 

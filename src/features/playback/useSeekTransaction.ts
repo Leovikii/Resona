@@ -16,15 +16,25 @@ export interface SeekTransaction {
 export function useSeekTransaction(
   authoritativePositionMs: number,
   runSeek: SeekCommand,
+  itemId: number | null,
 ): SeekTransaction {
   const [dragging, setDragging] = useState(false);
   const [pendingTarget, setPendingTarget] = useState<number | null>(null);
   const [dragPosition, setDragPositionState] = useState(authoritativePositionMs);
   const authoritativeRef = useRef(authoritativePositionMs);
   const transactionRef = useRef(0);
+  const itemRef = useRef(itemId);
 
   useEffect(() => {
     authoritativeRef.current = authoritativePositionMs;
+    if (itemRef.current !== itemId) {
+      itemRef.current = itemId;
+      transactionRef.current += 1;
+      setDragging(false);
+      setPendingTarget(null);
+      setDragPositionState(authoritativePositionMs);
+      return;
+    }
     if (
       !dragging
       && pendingTarget !== null
@@ -37,7 +47,7 @@ export function useSeekTransaction(
     if (!dragging && pendingTarget === null) {
       setDragPositionState(authoritativePositionMs);
     }
-  }, [authoritativePositionMs, dragging, pendingTarget]);
+  }, [authoritativePositionMs, dragging, pendingTarget, itemId]);
 
   const setDragPosition = useCallback((positionMs: number) => {
     setDragging(true);
@@ -54,7 +64,7 @@ export function useSeekTransaction(
     const result = await runSeek(target);
     if (transaction !== transactionRef.current) return result !== null;
 
-    if (result) {
+    if (result && result.currentItemId === itemId) {
       authoritativeRef.current = result.positionMs;
       setDragPositionState(result.positionMs);
       setPendingTarget(result.positionMs);
@@ -63,7 +73,7 @@ export function useSeekTransaction(
       setPendingTarget(null);
     }
     return result !== null;
-  }, [runSeek]);
+  }, [runSeek, itemId]);
 
   const acceptControlPosition = useCallback((positionMs: number) => {
     transactionRef.current += 1;

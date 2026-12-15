@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+pub mod compression_source;
 pub mod compression_tools;
 pub mod desktop_lyrics;
 pub mod distribution;

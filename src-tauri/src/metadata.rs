@@ -235,6 +235,9 @@ impl MetadataService {
         drop(cache);
 
         let summary = read_track_summary(path);
+        if summary.metadata_warning.is_some() {
+            return summary;
+        }
         let mut cache = self
             .summary_cache
             .lock()
@@ -445,6 +448,15 @@ fn read_track_summary(path: &Path) -> TrackSummary {
     }
 }
 
+fn artwork_fits(width: u32, height: u32, bytes: u64) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_ARTWORK_DIMENSION
+        && height <= MAX_ARTWORK_DIMENSION
+        && bytes <= MAX_DECODED_ARTWORK_BYTES
+        && u64::from(width) * u64::from(height) * 4 <= MAX_DECODED_ARTWORK_BYTES
+}
+
 fn decode_artwork(_mime_type: &str, bytes: &[u8]) -> Result<Arc<Artwork>, String> {
     if bytes.len() > MAX_ARTWORK_BYTES {
         return Err(format!("artwork exceeds {MAX_ARTWORK_BYTES} bytes"));
@@ -454,12 +466,7 @@ fn decode_artwork(_mime_type: &str, bytes: &[u8]) -> Result<Arc<Artwork>, String
         .map_err(|error| error.to_string())?;
     let decoder = reader.into_decoder().map_err(|error| error.to_string())?;
     let (width, height) = decoder.dimensions();
-    if width == 0
-        || height == 0
-        || width > MAX_ARTWORK_DIMENSION
-        || height > MAX_ARTWORK_DIMENSION
-        || u64::from(width) * u64::from(height) * 4 > MAX_DECODED_ARTWORK_BYTES
-    {
+    if !artwork_fits(width, height, decoder.total_bytes()) {
         return Err(format!("unsupported artwork dimensions {width}x{height}"));
     }
     let decoded = DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
@@ -570,13 +577,9 @@ fn inspect_artwork_candidate(path: PathBuf) -> Option<ArtworkCandidate> {
         return None;
     }
     let reader = ImageReader::open(&path).ok()?.with_guessed_format().ok()?;
-    let (width, height) = reader.into_dimensions().ok()?;
-    if width == 0
-        || height == 0
-        || width > MAX_ARTWORK_DIMENSION
-        || height > MAX_ARTWORK_DIMENSION
-        || u64::from(width) * u64::from(height) * 4 > MAX_DECODED_ARTWORK_BYTES
-    {
+    let decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if !artwork_fits(width, height, decoder.total_bytes()) {
         return None;
     }
     Some(ArtworkCandidate {
@@ -741,14 +744,18 @@ mod tests {
     }
 
     #[test]
-    fn lightweight_summary_cache_is_bounded_and_omits_artwork_work() {
+    fn summary_failures_are_retried_and_cache_remains_bounded() {
         let service = MetadataService::default();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/audio/flac_44100_16_stereo.flac");
+        let first = dir.path().join("0.flac");
+        assert!(service.load_summary(&first).metadata_warning.is_some());
+        assert!(service.summary_cache.lock().unwrap().is_empty());
         for index in 0..=MAX_SUMMARY_CACHE_ENTRIES {
-            let path = PathBuf::from(format!("missing-summary-{index}.flac"));
-            let summary = service.load_summary(&path);
-            assert_eq!(summary.path, path.to_string_lossy());
-            assert_eq!(summary.title, None);
-            assert!(summary.metadata_warning.is_some());
+            let path = dir.path().join(format!("{index}.flac"));
+            std::fs::copy(&fixture, &path).unwrap();
+            assert!(service.load_summary(&path).metadata_warning.is_none());
         }
         assert_eq!(
             service.summary_cache.lock().expect("summary cache").len(),
@@ -771,6 +778,13 @@ mod tests {
             Some(AudioQuality::Hq)
         );
         assert_eq!(classify_quality("MP3", Some(44_100), None, Some(192)), None);
+    }
+
+    #[test]
+    fn artwork_budget_accounts_for_16_bit_channels() {
+        assert!(artwork_fits(4096, 4096, 4096 * 4096 * 4));
+        assert!(!artwork_fits(4096, 4096, 4096 * 4096 * 8));
+        assert!(!artwork_fits(4097, 4096, 4097 * 4096));
     }
 
     #[test]

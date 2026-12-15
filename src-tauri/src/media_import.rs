@@ -925,6 +925,44 @@ mod tests {
     }
 
     #[test]
+    fn failed_playlist_switch_commits_matching_sequence_and_allows_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = PersistenceService::open(&dir.path().join("lists.sqlite")).unwrap();
+        let default = dir.path().join("default.wav");
+        let user = dir.path().join("user.wav");
+        File::create(&default).unwrap();
+        File::create(&user).unwrap();
+        let list =
+            crate::playlists::create_playlist(&database, "invalid", vec![user], None, false, true)
+                .unwrap();
+        let engine = Arc::new(RodioPlaybackEngine::new());
+        let service = MediaImportService::new(Arc::clone(&engine));
+        let added = service.add_paths(vec![default], None).unwrap();
+        let id = added.default_playlist.items[0].id;
+        service.play_item(id).unwrap();
+        let result = service
+            .play_user_playlist(&database, list.playlist.id, list.items[0].id)
+            .unwrap();
+        assert!(result.playback.error.is_some());
+        assert_eq!(
+            service.active_playlist().unwrap(),
+            Some(ActivePlaylistSnapshot::user_playlist(list.playlist.id))
+        );
+        service
+            .remove_user_playlist_item(&database, list.playlist.id, list.items[0].id)
+            .unwrap();
+        assert!(engine.snapshot().unwrap().queue.is_empty());
+        let result = service.play_item(id).unwrap();
+        assert!(result.playback.error.is_some());
+        assert_eq!(
+            service.active_playlist().unwrap(),
+            Some(ActivePlaylistSnapshot::default_playlist())
+        );
+        service.remove_items(&[id]).unwrap();
+        assert!(engine.snapshot().unwrap().queue.is_empty());
+    }
+
+    #[test]
     fn deleting_duplicate_tracks_preserves_the_other_queue_ids() {
         let directory = tempfile::tempdir().unwrap();
         let database = PersistenceService::open(&directory.path().join("lists.sqlite")).unwrap();

@@ -99,7 +99,9 @@ pub struct PlaybackSnapshot {
     pub duration_ms: Option<u64>,
     pub volume: f32,
     pub seekable: bool,
-    pub queue: Vec<QueueItemSnapshot>,
+    pub queue: Arc<Vec<QueueItemSnapshot>>,
+    pub queue_revision: u64,
+    pub can_go_next: bool,
     pub current_item_id: Option<u64>,
     pub playback_mode: PlaybackMode,
     pub output: OutputSnapshot,
@@ -114,6 +116,16 @@ pub struct RestoredPlaybackSession {
     pub playback_mode: PlaybackMode,
 }
 
+impl PlaybackSnapshot {
+    pub fn limit_poll_queue(&mut self, known: Option<u64>, compact: bool) {
+        if known == Some(self.queue_revision) {
+            self.queue = Arc::default();
+        } else if compact {
+            self.queue = Arc::new(self.queue.first().cloned().into_iter().collect());
+        }
+    }
+}
+
 impl Default for PlaybackSnapshot {
     fn default() -> Self {
         Self {
@@ -124,7 +136,9 @@ impl Default for PlaybackSnapshot {
             duration_ms: None,
             volume: 1.0,
             seekable: false,
-            queue: Vec::new(),
+            queue: Arc::default(),
+            queue_revision: 0,
+            can_go_next: false,
             current_item_id: None,
             playback_mode: PlaybackMode::Sequential,
             output: OutputSnapshot::default(),
@@ -606,7 +620,7 @@ where
 
 #[derive(Clone, Copy, Debug)]
 struct OutputRecovery {
-    index: usize,
+    item_id: u64,
     position_ms: u64,
     paused: bool,
 }
@@ -668,14 +682,17 @@ impl AudioActor {
     }
 
     fn run(mut self, receiver: Receiver<AudioCommand>) {
+        let mut tick = Instant::now() + ACTOR_TICK;
         loop {
-            match receiver.recv_timeout(ACTOR_TICK) {
+            match receiver.recv_timeout(tick.saturating_duration_since(Instant::now())) {
                 Ok(AudioCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(command) => self.handle(command),
-                Err(RecvTimeoutError::Timeout) => {
-                    self.refresh_finished_playback();
-                    self.refresh_output_lifecycle();
-                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if Instant::now() >= tick {
+                self.refresh_finished_playback();
+                self.refresh_output_lifecycle();
+                tick = Instant::now() + ACTOR_TICK;
             }
         }
 
@@ -763,6 +780,8 @@ impl AudioActor {
 
     fn replace_queue(&mut self, sources: Vec<MediaSource>) -> CommandResult {
         self.stop_player();
+        self.recovery = None;
+        self.restored_position_ms = None;
         self.queue = sources
             .into_iter()
             .map(|source| {
@@ -780,7 +799,8 @@ impl AudioActor {
             },
             volume: self.snapshot.volume,
             playback_mode: self.snapshot.playback_mode,
-            queue: self.queue.iter().map(QueueItem::snapshot).collect(),
+            queue: Arc::new(self.queue.iter().map(QueueItem::snapshot).collect()),
+            queue_revision: self.snapshot.queue_revision.wrapping_add(1),
             output: self.output.snapshot(),
             ..PlaybackSnapshot::default()
         };
@@ -883,7 +903,18 @@ impl AudioActor {
             return Err(PlaybackError::QueueItemNotFound);
         }
         self.replace_queue(sources)?;
+        // The sequence is committed even when no source can be played. The
+        // importing service must commit its matching playlist and report the failure.
         self.start_from_index(selected_index)
+            .or_else(|error| self.committed_playback_failure(error))
+    }
+
+    fn committed_playback_failure(&mut self, error: PlaybackError) -> CommandResult {
+        self.snapshot.status = PlaybackStatus::Failed;
+        self.snapshot.position_ms = 0;
+        self.snapshot.error = Some(error.failure());
+        self.sync_snapshot_queue();
+        Ok(self.snapshot.clone())
     }
 
     fn play_queue_item(&mut self, id: u64) -> CommandResult {
@@ -949,13 +980,7 @@ impl AudioActor {
                             0,
                             self.snapshot.status == PlaybackStatus::Paused,
                         )
-                        .or_else(|error| {
-                            self.snapshot.status = PlaybackStatus::Failed;
-                            self.snapshot.position_ms = 0;
-                            self.snapshot.error = Some(error.failure());
-                            self.sync_snapshot_queue();
-                            Ok(self.snapshot.clone())
-                        });
+                        .or_else(|error| self.committed_playback_failure(error));
                 }
                 self.snapshot.position_ms = 0;
                 self.current_index = Some(next);
@@ -1014,6 +1039,7 @@ impl AudioActor {
         self.snapshot.playback_mode = mode;
         self.cancel_preloaded_sources();
         self.preload_next()?;
+        self.sync_snapshot_queue();
         Ok(self.snapshot.clone())
     }
 
@@ -1067,6 +1093,7 @@ impl AudioActor {
         if index >= self.queue.len() {
             return Err(PlaybackError::QueueItemNotFound);
         }
+        self.recovery = None;
         self.stop_player();
         self.current_index = None;
         for item in &mut self.queue {
@@ -1137,8 +1164,8 @@ impl AudioActor {
             self.snapshot.position_ms = bounded_position;
             self.restored_position_ms = None;
             self.snapshot.error = None;
-            self.sync_snapshot_queue();
             self.preload_next()?;
+            self.sync_snapshot_queue();
             return Ok(self.snapshot.clone());
         }
     }
@@ -1162,7 +1189,7 @@ impl AudioActor {
             return None;
         }
         Some(OutputRecovery {
-            index,
+            item_id: self.queue[index].id,
             position_ms: self
                 .player
                 .as_ref()
@@ -1176,12 +1203,14 @@ impl AudioActor {
         let Some(recovery) = self.recovery.take() else {
             return Ok(());
         };
-        if recovery.index >= self.queue.len() {
+        let Some(index) = self
+            .queue
+            .iter()
+            .position(|item| item.id == recovery.item_id)
+        else {
             return Ok(());
-        }
-        if let Err(error) =
-            self.start_from_index_at(recovery.index, recovery.position_ms, recovery.paused)
-        {
+        };
+        if let Err(error) = self.start_from_index_at(index, recovery.position_ms, recovery.paused) {
             self.stop_player();
             self.snapshot.status = PlaybackStatus::Failed;
             self.snapshot.error = Some(error.failure());
@@ -1193,7 +1222,9 @@ impl AudioActor {
     }
 
     fn suspend_output(&mut self, error: PlaybackError) {
-        self.recovery = self.capture_output_recovery();
+        if self.recovery.is_none() {
+            self.recovery = self.capture_output_recovery();
+        }
         self.stop_player();
         self.output.mark_unavailable(&error);
         self.snapshot.status = if self.recovery.is_some() {
@@ -1326,7 +1357,16 @@ impl AudioActor {
     }
 
     fn sync_snapshot_queue(&mut self) {
-        self.snapshot.queue = self.queue.iter().map(QueueItem::snapshot).collect();
+        self.snapshot.queue = Arc::new(self.queue.iter().map(QueueItem::snapshot).collect());
+        self.snapshot.queue_revision = self.snapshot.queue_revision.wrapping_add(1);
+        self.snapshot.can_go_next =
+            self.current_index
+                .is_some_and(|index| match self.snapshot.playback_mode {
+                    PlaybackMode::Shuffle | PlaybackMode::RepeatAll => {
+                        self.next_valid_index(0).is_some()
+                    }
+                    _ => self.next_valid_index(index + 1).is_some(),
+                });
         self.sync_current_snapshot();
     }
 
@@ -1356,9 +1396,6 @@ impl AudioActor {
 
     fn refresh_queue_order(&mut self) -> Result<(), PlaybackError> {
         if let Some(index) = self.current_index {
-            if let Some(recovery) = &mut self.recovery {
-                recovery.index = index;
-            }
             if let Some(current) = self.source_signals.front_mut() {
                 current.index = index;
                 self.preload_next()?;
@@ -2366,10 +2403,10 @@ mod tests {
     fn recovers_after_a_32_bit_flac_decode_failure() {
         let engine = RodioPlaybackEngine::new();
         let unsupported = fixture_directory().join("flac_48000_32_stereo.flac");
-        assert!(matches!(
-            engine.replace_queue_and_play(vec![MediaSource::file(unsupported)], 0),
-            Err(PlaybackError::Decode(_))
-        ));
+        let result = engine
+            .replace_queue_and_play(vec![MediaSource::file(unsupported)], 0)
+            .unwrap();
+        assert_eq!(result.status, PlaybackStatus::Failed);
 
         let failed = engine.snapshot().expect("read failed snapshot");
         assert_eq!(failed.status, PlaybackStatus::Failed);
@@ -2504,6 +2541,82 @@ mod tests {
     }
 
     #[test]
+    fn large_queue_poll_shares_storage_and_omits_unchanged_rows() {
+        let mut actor = AudioActor::new();
+        actor
+            .replace_queue(
+                (0..10000)
+                    .map(|i| MediaSource::file(format!("folder/track-{i}.wav").into()))
+                    .collect(),
+            )
+            .unwrap();
+        let mut poll = actor.snapshot.clone();
+        assert!(Arc::ptr_eq(&poll.queue, &actor.snapshot.queue));
+        let full = serde_json::to_vec(&poll).unwrap().len();
+        poll.limit_poll_queue(Some(actor.snapshot.queue_revision), false);
+        let delta = serde_json::to_vec(&poll).unwrap().len();
+        eprintln!("10000 rows: full={full}, unchanged={delta}");
+        assert!(delta < 1024 && full > delta * 1000);
+    }
+
+    #[test]
+    fn poll_sends_only_changed_sequences_and_next_matches_actor() {
+        let mut actor = AudioActor::new();
+        actor
+            .replace_queue(vec![
+                MediaSource::file("a.wav".into()),
+                MediaSource::file("b.wav".into()),
+            ])
+            .unwrap();
+        actor.current_index = Some(1);
+        actor.sync_snapshot_queue();
+        let mut poll = actor.snapshot.clone();
+        assert!(!poll.can_go_next);
+        let known = Some(poll.queue_revision);
+        poll.limit_poll_queue(known, false);
+        assert!(poll.queue.is_empty());
+        let mut changed = actor.set_playback_mode(PlaybackMode::RepeatAll).unwrap();
+        assert!(changed.can_go_next);
+        changed.limit_poll_queue(known, false);
+        assert_eq!(changed.queue.len(), 2);
+        changed.limit_poll_queue(None, true);
+        assert_eq!(changed.queue.len(), 1);
+        assert_eq!(actor.snapshot.queue.len(), 2);
+    }
+
+    #[test]
+    fn failed_replacement_commits_new_queue_and_discards_old_recovery() {
+        let mut actor = AudioActor::new();
+        actor
+            .replace_queue(vec![MediaSource::file("old.wav".into())])
+            .unwrap();
+        actor.current_index = Some(0);
+        actor.snapshot.status = PlaybackStatus::Paused;
+        actor.snapshot.position_ms = 4321;
+        for _ in 0..2 {
+            actor.suspend_output(PlaybackError::OutputDeviceUnavailable("lost".into()));
+        }
+        assert_eq!(actor.recovery.as_ref().unwrap().position_ms, 4321);
+        let result = actor
+            .replace_queue_and_play(
+                vec![MediaSource::file(
+                    fixture_directory().join("missing032.wav"),
+                )],
+                0,
+            )
+            .unwrap();
+        assert!(actor.recovery.is_none());
+        assert!(result.queue[0].path.ends_with("missing032.wav"));
+        assert_eq!(result.status, PlaybackStatus::Failed);
+        assert!(result.error.is_some());
+        assert!(actor
+            .remove_queue_items(vec![result.queue[0].id])
+            .unwrap()
+            .queue
+            .is_empty());
+    }
+
+    #[test]
     fn failed_output_recovery_preserves_a_diagnostic_without_opening_audio() {
         let mut actor = AudioActor::new();
         actor
@@ -2512,7 +2625,7 @@ mod tests {
             )])
             .unwrap();
         actor.recovery = Some(OutputRecovery {
-            index: 0,
+            item_id: actor.queue[0].id,
             position_ms: 1000,
             paused: true,
         });

@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { ActionIcon } from "@mantine/core";
 import { Copy, Minus, Settings, Square, Wrench, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import icon from "../../../assets/resona-icon.svg";
+import icon from "../../../src-tauri/icons/64x64.png";
 import { observeWindowState, performWindowAction, resizeWindow, type WindowAction } from "../bridge/windowControls";
 
 const titleBarIconProps = { size: 16, strokeWidth: 1.5, absoluteStrokeWidth: true };

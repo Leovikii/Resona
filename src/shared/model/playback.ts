@@ -47,6 +47,8 @@ export interface PlaybackSnapshot {
   volume: number;
   seekable: boolean;
   queue: QueueItem[];
+  queueRevision?: number;
+  canGoNext?: boolean;
   currentItemId: number | null;
   playbackMode: PlaybackMode;
   output: OutputSnapshot;
@@ -141,7 +143,9 @@ export function mergePlaybackSnapshot(
   previous: PlaybackSnapshot,
   next: PlaybackSnapshot,
 ): PlaybackSnapshot {
-  const queue = sameQueue(previous.queue, next.queue) ? previous.queue : next.queue;
+  const queue = next.queueRevision !== undefined
+    ? (previous.queueRevision === next.queueRevision ? previous.queue : next.queue)
+    : (sameQueue(previous.queue, next.queue) ? previous.queue : next.queue);
   const output = sameOutput(previous.output, next.output) ? previous.output : next.output;
   const error = sameFailure(previous.error, next.error) ? previous.error : next.error;
   if (
@@ -153,7 +157,9 @@ export function mergePlaybackSnapshot(
     && previous.seekable === next.seekable
     && previous.currentItemId === next.currentItemId
     && previous.playbackMode === next.playbackMode
-    && previous.queue === queue
+    && previous.queueRevision === next.queueRevision
+      && previous.canGoNext === next.canGoNext
+      && previous.queue === queue
     && previous.output === output
     && previous.error === error
   ) {

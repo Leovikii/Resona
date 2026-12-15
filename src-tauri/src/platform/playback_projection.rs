@@ -16,7 +16,7 @@ enum ProjectionCommand {
 }
 
 pub struct NativePlaybackProjection {
-    subscribers: Arc<Mutex<Vec<Sender<NativePlaybackSnapshot>>>>,
+    subscribers: Arc<Mutex<Vec<mpsc::SyncSender<NativePlaybackSnapshot>>>>,
     commands: Sender<ProjectionCommand>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -95,7 +95,9 @@ impl NativePlaybackProjection {
         engine: Arc<RodioPlaybackEngine>,
         metadata: Arc<MetadataService>,
     ) -> Result<Self, String> {
-        let subscribers = Arc::new(Mutex::new(Vec::<Sender<NativePlaybackSnapshot>>::new()));
+        let subscribers = Arc::new(Mutex::new(
+            Vec::<mpsc::SyncSender<NativePlaybackSnapshot>>::new(),
+        ));
         let subscribers_for_worker = Arc::clone(&subscribers);
         let (commands, receiver) = mpsc::channel();
         let wake = commands.clone();
@@ -130,7 +132,12 @@ impl NativePlaybackProjection {
                     subscribers_for_worker
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .retain(|subscriber| subscriber.send(projection.clone()).is_ok());
+                        .retain(|subscriber| {
+                            !matches!(
+                                subscriber.try_send(projection.clone()),
+                                Err(mpsc::TrySendError::Disconnected(_))
+                            )
+                        });
                 }
             })
             .map_err(|error| format!("failed to start native playback projection: {error}"))?;
@@ -142,7 +149,7 @@ impl NativePlaybackProjection {
     }
 
     pub fn subscribe(&self) -> Receiver<NativePlaybackSnapshot> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(1);
         self.subscribers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -256,7 +263,8 @@ mod tests {
                     start_ms: 1000,
                     end_ms: Some(2000),
                 }),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         assert_eq!(

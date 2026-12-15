@@ -118,6 +118,8 @@ struct LyricsCache {
     audio_path: Option<PathBuf>,
     revision: u64,
     loaded: LoadedLyrics,
+    cue_range: Option<(u64, Option<u64>)>,
+    pending: Vec<(u64, std::sync::mpsc::Receiver<LoadedLyrics>)>,
 }
 
 #[derive(Default)]
@@ -141,20 +143,58 @@ impl LyricsService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if cache.audio_path != audio_path {
-            drop(cache);
-            let loaded = audio_path
-                .as_deref()
-                .map(load_for_audio)
-                .unwrap_or(LoadedLyrics::Idle);
-            cache = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cache.audio_path != audio_path {
-                cache.audio_path = audio_path;
-                cache.revision = cache.revision.wrapping_add(1).max(1);
-                cache.loaded = loaded;
+        let cue_range = playback
+            .current_item_id
+            .and_then(|id| playback.queue.iter().find(|item| item.id == id))
+            .and_then(|item| item.cue.as_ref())
+            .map(|cue| (cue.start_ms, cue.end_ms));
+        if cache.audio_path != audio_path || cache.cue_range != cue_range {
+            cache.audio_path = audio_path.clone();
+            cache.cue_range = cue_range;
+            cache.revision = cache.revision.wrapping_add(1).max(1);
+            cache.loaded = LoadedLyrics::Idle;
+        }
+        // Slow sidecar reads must not hold up either window's playback clock.
+        let generation = cache.revision;
+        let mut ready = None;
+        cache.pending.retain(|(id, rx)| match rx.try_recv() {
+            Ok(value) => {
+                if *id == generation {
+                    ready = Some(value)
+                }
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                log::warn!("Lyrics worker disconnected");
+                false
+            }
+        });
+        if let Some(loaded) = ready {
+            cache.loaded = loaded;
+            cache.revision = cache.revision.wrapping_add(1).max(1);
+        } else if let Some(path) = audio_path.filter(|_| {
+            matches!(cache.loaded, LoadedLyrics::Idle)
+                && cache.pending.len() < 2
+                && !cache.pending.iter().any(|(id, _)| *id == generation)
+        }) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            match std::thread::Builder::new()
+                .name("resona-lyrics".into())
+                .spawn(move || {
+                    let mut loaded = load_for_audio(&path);
+                    if let (LoadedLyrics::Document(document), Some((start, end))) =
+                        (&mut loaded, cue_range)
+                    {
+                        clip_cue_lines(&mut document.lines, start, end);
+                    }
+                    let _ = tx.send(loaded);
+                }) {
+                Ok(_) => cache.pending.push((generation, rx)),
+                Err(error) => {
+                    cache.loaded =
+                        LoadedLyrics::Failed(LyricsError::Read(error.to_string()).failure());
+                }
             }
         }
 
@@ -200,6 +240,19 @@ impl LyricsService {
             error,
         }
     }
+}
+
+fn clip_cue_lines(lines: &mut Vec<LyricsLine>, start: u64, end: Option<u64>) {
+    lines.retain_mut(|line| {
+        if line.start_ms < start || end.is_some_and(|limit| line.start_ms >= limit) {
+            return false;
+        }
+        line.start_ms -= start;
+        line.end_ms = line
+            .end_ms
+            .map(|t| t.min(end.unwrap_or(u64::MAX)).saturating_sub(start));
+        true
+    });
 }
 
 fn load_for_audio(audio_path: &Path) -> LoadedLyrics {
@@ -722,6 +775,42 @@ mod tests {
     }
 
     #[test]
+    fn previous_lyrics_worker_cannot_overwrite_new_track() {
+        let service = LyricsService::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut cache = service.cache.lock().unwrap();
+            cache.revision = 3;
+            cache.audio_path = Some("current.wav".into());
+            cache.loaded = LoadedLyrics::Missing;
+            cache.pending.push((2, rx));
+        }
+        assert!(tx
+            .send(LoadedLyrics::Document(
+                parse_lrc("[00:00.00]wrong track").unwrap()
+            ))
+            .is_ok());
+        let snapshot = service.snapshot(
+            &PlaybackSnapshot {
+                path: Some("current.wav".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(snapshot.status, LyricsStatus::Missing);
+        assert_eq!(snapshot.revision, 3);
+    }
+
+    #[test]
+    fn cue_lyrics_use_relative_times_and_discard_other_tracks() {
+        let mut doc = parse_lrc("[00:01.00]one\n[00:04.00]two\n[00:08.00]three").unwrap();
+        clip_cue_lines(&mut doc.lines, 3000, Some(7000));
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.lines[0].start_ms, 1000);
+        assert_eq!(doc.lines[0].end_ms, Some(4000));
+    }
+
+    #[test]
     fn service_sends_document_once_and_repositions_after_seek() {
         let root = temp_root();
         let audio = root.join("track.flac");
@@ -734,7 +823,15 @@ mod tests {
             position_ms: 1_500,
             ..PlaybackSnapshot::default()
         };
-        let first = service.snapshot(&playback, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let first = loop {
+            let result = service.snapshot(&playback, None);
+            if result.status != LyricsStatus::Idle {
+                break result;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         assert_eq!(first.status, LyricsStatus::Ready);
         assert_eq!(first.active_line_index, Some(0));
         assert!(first.document.is_some());

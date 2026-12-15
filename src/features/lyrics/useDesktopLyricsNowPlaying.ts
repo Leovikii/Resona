@@ -66,6 +66,7 @@ export function useDesktopLyricsNowPlaying() {
     try {
       const next = await invokeTauri<NowPlayingSnapshot>("get_now_playing_state", {
         knownLyricsRevision: revisionRef.current,
+        compactQueue: true,
       });
       if (request !== refreshRequestRef.current) return;
       acceptPlayback(next.playback);
@@ -97,9 +98,15 @@ export function useDesktopLyricsNowPlaying() {
   }, [acceptPlayback, playback, preview]);
 
   useEffect(() => {
-    void refresh();
     if (preview || !documentVisible) return;
-    const timer = window.setInterval(() => void refresh(), 750);
+    let polling = false;
+    const poll = async () => {
+      if (polling) return;
+      polling = true;
+      try { await refresh(); } finally { polling = false; }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 750);
     return () => { refreshRequestRef.current += 1; window.clearInterval(timer); };
   }, [documentVisible, preview, refresh]);
 

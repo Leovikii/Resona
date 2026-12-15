@@ -343,7 +343,7 @@ mod windows_impl {
                 status: snapshot.status,
                 has_current: snapshot.current_item_id.is_some(),
                 has_previous: current_index.is_some_and(|index| index > 0),
-                has_next: current_index.is_some_and(|index| index + 1 < snapshot.queue.len()),
+                has_next: snapshot.can_go_next,
                 position_ms: snapshot.position_ms,
                 duration_ms: snapshot.duration_ms,
                 seekable: snapshot.seekable,

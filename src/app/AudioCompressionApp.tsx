@@ -410,7 +410,10 @@ export default function AudioCompressionApp() {
             {compression.scan.roots.length === 0 ? (
               <CompressionEmpty icon={<FileAudio />} label={t("compression.emptyInputs")} />
             ) : (
-              <div className="compression-tree" role="tree">
+              <div className="compression-tree" role="tree" tabIndex={0}
+                onFocus={(event) => {
+                  if (event.target === event.currentTarget && !event.currentTarget.contains(event.relatedTarget as Node | null)) event.currentTarget.querySelector<HTMLElement>('[role="treeitem"]')?.focus();
+                }}>
                 {compression.scan.roots.map((node) => (
                   <CompressionTreeNode
                     disabled={locked}
@@ -484,7 +487,29 @@ function CompressionTreeNode({ disabled, expanded, level, node, onRemove, onTogg
   const item = directory ? undefined : taskItems.get(node.path);
   const progress = item ? Math.round(item.progress * 100) : 0;
   return (
-    <div role="treeitem" aria-expanded={directory ? open : undefined}>
+    <div role="treeitem" tabIndex={-1} aria-expanded={directory ? open : undefined}
+      onKeyDown={(event) => {
+        const row = event.currentTarget;
+        if (event.target !== row) return;
+        const key = event.key;
+        if (!["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "Home", "End", "Enter", " "].includes(key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (key === "ArrowLeft") {
+          if (directory && open) onToggle(node.path);
+          else row.parentElement?.closest<HTMLElement>('[role="treeitem"]')?.focus();
+        } else if (key === "ArrowRight") {
+          if (directory && !open) onToggle(node.path);
+          else row.querySelector<HTMLElement>('[role="treeitem"]')?.focus();
+        } else if (key === "Enter" || key === " ") {
+          if (directory && !event.repeat) onToggle(node.path);
+        } else {
+          const rows = Array.from(row.closest('[role="tree"]')!.querySelectorAll<HTMLElement>('[role="treeitem"]'));
+          const index = key === "Home" ? 0 : key === "End" ? rows.length - 1
+            : rows.indexOf(row) + (key === "ArrowUp" ? -1 : 1);
+          rows[index]?.focus();
+        }
+      }}>
       <div
         className="compression-tree-row"
         data-status={item?.status}
@@ -520,7 +545,7 @@ function CompressionTreeNode({ disabled, expanded, level, node, onRemove, onTogg
           </ActionIcon>
         </Hint>
       </div>
-      {item?.status === "failed" && item.message && <Text c="red" role="alert" size="xs">{item.message}</Text>}
+      {item?.message && <Text c={item.status === "failed" ? "red" : "yellow"} role="alert" size="xs">{item.message}</Text>}
       {directory && open && (
         <>
           {visibleChildren.map((child) => (

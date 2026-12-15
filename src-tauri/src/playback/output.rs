@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::str::FromStr;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 
 use rodio::cpal::traits::HostTrait;
 use rodio::cpal::{self, DeviceId, InterfaceType};
@@ -52,12 +52,11 @@ pub(super) struct OutputDeviceManager {
     status: OutputStatus,
     error: Option<PlaybackFailure>,
     stream_errors: Receiver<String>,
-    stream_error_sender: Sender<String>,
 }
 
 impl OutputDeviceManager {
     pub(super) fn new() -> Self {
-        let (stream_error_sender, stream_errors) = mpsc::channel();
+        let (_, stream_errors) = mpsc::channel();
         Self {
             output: None,
             selected_device_id: None,
@@ -67,7 +66,6 @@ impl OutputDeviceManager {
             status: OutputStatus::Closed,
             error: None,
             stream_errors,
-            stream_error_sender,
         }
     }
 
@@ -97,6 +95,7 @@ impl OutputDeviceManager {
 
     pub(super) fn close(&mut self) {
         self.output = None;
+        self.stream_errors = mpsc::channel().1;
         self.active_device_id = None;
         self.active_device_name = None;
         self.status = OutputStatus::Closed;
@@ -156,16 +155,24 @@ impl OutputDeviceManager {
 
     fn open_selection(&mut self, device_id: Option<String>) -> Result<(), PlaybackError> {
         let (device, active_id, active_name) = resolve_device(device_id.as_deref())?;
-        let error_sender = self.stream_error_sender.clone();
+        // Each stream owns its callback channel. A late callback from an old
+        // device cannot suspend the active stream.
+        let (error_sender, stream_errors) = mpsc::sync_channel(1);
         let mut output = DeviceSinkBuilder::from_device(device)
             .map_err(|error| PlaybackError::OpenOutput(error.to_string()))?
             .with_error_callback(move |error| {
-                let _ = error_sender.send(error.to_string());
+                if error.kind() == cpal::ErrorKind::Xrun {
+                    log::debug!("Transient audio buffer error: {error}");
+                    return;
+                }
+                // One error is sufficient to suspend this stream.
+                let _ = error_sender.try_send(error.to_string());
             })
             .open_sink_or_fallback()
             .map_err(|error| PlaybackError::OpenOutput(error.to_string()))?;
         output.log_on_drop(false);
 
+        self.stream_errors = stream_errors;
         self.output = Some(output);
         self.selected_device_id = device_id;
         self.active_device_id = Some(active_id);
