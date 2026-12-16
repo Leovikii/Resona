@@ -84,13 +84,20 @@ for (const [sourcePath, outputs] of iconSets) {
   try {
     let source = resolve(projectRoot, sourcePath);
     const fileIcon = sourcePath.startsWith("assets/resona-file-");
-    if (fileIcon || sourcePath === "assets/resona-icon.svg") {
-      // R1 spans y=3.406..46, with the file badge stroke reaching 46.5.
-      // Only change the square viewport in staging, keeping every path proportional.
-      const viewBox = fileIcon ? "2.4 3.35 43.2 43.2" : "2.65 3.35 42.7 42.7";
+    const appIcon = sourcePath === "assets/resona-icon.svg";
+    if (fileIcon || appIcon || sourcePath.includes("/taskbar-")) {
       const svg = readFileSync(source, "utf8");
-      const framed = svg.replace('viewBox="0 0 48 48"', `viewBox="${viewBox}"`);
-      if (framed === svg) throw new Error("Review the R1 icon crop for the new viewBox");
+      let framed;
+      if (fileIcon || appIcon) {
+        // Fit the full height (y=3.406..46, or 46.5 with the badge stroke).
+        // Square viewports preserve the original proportions and horizontal space.
+        const viewBox = fileIcon ? "2.45 3.4 43.1 43.1" : "2.7 3.4 42.6 42.6";
+        framed = svg.replace('viewBox="0 0 48 48"', `viewBox="${viewBox}"`);
+      } else {
+        // Keep the transport glyphs proportional, including their rounded stroke.
+        framed = svg.replace('viewBox="0 0 32 32"', 'viewBox="2.4 2.4 27.2 27.2"');
+      }
+      if (framed === svg) throw new Error(`Review the icon bounds for ${sourcePath}`);
       source = join(staging, basename(sourcePath));
       writeFileSync(source, framed);
     }

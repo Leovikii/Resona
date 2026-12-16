@@ -143,21 +143,20 @@ export function playlistTrackDuration(
   return endMs === null ? null : Math.max(0, endMs - startMs);
 }
 
-export function playlistDurationSummary<T extends PlaylistTreeItem>(
-  items: T[],
-  summaries: Map<string, PlaylistTrackSummary>,
-  startPosition = 0,
-  endPosition = items.length,
-): PlaylistDurationSummary {
-  let durationMs = 0;
-  let complete = true;
-  for (let position = startPosition; position < endPosition; position += 1) {
-    const item = items[position];
+export function playlistDurationIndex<T extends PlaylistTreeItem>(
+  items: T[], summaries: Map<string, PlaylistTrackSummary>,
+) {
+  const durations = new Float64Array(items.length + 1);
+  const unknown = new Uint32Array(items.length + 1);
+  items.forEach((item, i) => {
     const duration = playlistTrackDuration(item, summaries.get(item.path));
-    if (duration === null) complete = false;
-    else durationMs += duration;
-  }
-  return { complete, durationMs };
+    durations[i + 1] = durations[i] + (duration ?? 0);
+    unknown[i + 1] = unknown[i] + Number(duration === null);
+  });
+  return (start = 0, end = items.length): PlaylistDurationSummary => ({
+    durationMs: durations[end] - durations[start],
+    complete: unknown[end] === unknown[start],
+  });
 }
 
 function buildRange<T extends PlaylistTreeItem>(

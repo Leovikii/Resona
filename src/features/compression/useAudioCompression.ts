@@ -22,24 +22,32 @@ export function useAudioCompression() {
   const scanRef = useRef(scan);
   scanRef.current = scan;
   const requestRef = useRef(false);
+  const taskRead = useRef(0);
+  const scanRead = useRef(0);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     if (!isTauriRuntime()) return;
+    if (requestRef.current) return;
+    const ticket = ++taskRead.current;
     try {
-      setSnapshot(await invokeTauri<CompressionSnapshot>("get_audio_compression_state"));
+      const next = await invokeTauri<CompressionSnapshot>("get_audio_compression_state");
+      if (ticket === taskRead.current) setSnapshot(next);
     } catch (nextError) {
-      setError(errorMessage(nextError));
+      if (ticket === taskRead.current) setError(errorMessage(nextError));
     }
   }, []);
 
   const refreshScan = useCallback(async () => {
     if (!isTauriRuntime()) return;
+    if (requestRef.current) return;
+    const ticket = ++scanRead.current;
     try {
-      setScan(await invokeTauri<CompressionScanSnapshot>("get_audio_compression_scan_state"));
+      const next = await invokeTauri<CompressionScanSnapshot>("get_audio_compression_scan_state");
+      if (ticket === scanRead.current) setScan(next);
     } catch (nextError) {
-      setError(errorMessage(nextError));
+      if (ticket === scanRead.current) setError(errorMessage(nextError));
     }
   }, []);
 
@@ -53,8 +61,14 @@ export function useAudioCompression() {
       !documentVisible
       || (snapshot.status !== "running" && snapshot.status !== "cancelling")
     ) return;
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 300);
+    let inFlight = false;
+    const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try { await refresh(); } finally { inFlight = false; }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 300);
     return () => window.clearInterval(timer);
   }, [documentVisible, refresh, snapshot.status]);
 
@@ -63,14 +77,22 @@ export function useAudioCompression() {
       !documentVisible
       || (scan.status !== "scanning" && scan.status !== "cancelling")
     ) return;
-    void refreshScan();
-    const timer = window.setInterval(() => void refreshScan(), 250);
+    let inFlight = false;
+    const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try { await refreshScan(); } finally { inFlight = false; }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 250);
     return () => window.clearInterval(timer);
   }, [documentVisible, refreshScan, scan.status]);
 
   const changeInputs = useCallback(async (command: string, paths: string[] = []) => {
     if (requestRef.current || (command !== "clear_audio_compression_inputs" && paths.length === 0)) return false;
     requestRef.current = true;
+    scanRead.current++;
+    taskRead.current++;
     setPending(true);
     try {
       const next = isTauriRuntime()
@@ -102,11 +124,16 @@ export function useAudioCompression() {
       setScan((current) => ({ ...current, status: "cancelled" }));
       return;
     }
+    if (requestRef.current) return;
+    requestRef.current = true;
+    scanRead.current++;
     try {
       setScan(await invokeTauri<CompressionScanSnapshot>("cancel_audio_compression_scan"));
       setError(null);
     } catch (nextError) {
       setError(errorMessage(nextError));
+    } finally {
+      requestRef.current = false;
     }
   }, []);
 
@@ -118,6 +145,8 @@ export function useAudioCompression() {
   ) => {
     if (requestRef.current || snapshot.status !== "idle" || scan.status !== "ready" || paths.length === 0) return false;
     requestRef.current = true;
+    scanRead.current++;
+    taskRead.current++;
     setPending(true);
     try {
       const next = isTauriRuntime()
@@ -158,11 +187,16 @@ export function useAudioCompression() {
 
   const cancel = useCallback(async () => {
     if (!isTauriRuntime()) return;
+    if (requestRef.current) return;
+    requestRef.current = true;
+    taskRead.current++;
     try {
       setSnapshot(await invokeTauri<CompressionSnapshot>("cancel_audio_compression"));
       setError(null);
     } catch (nextError) {
       setError(errorMessage(nextError));
+    } finally {
+      requestRef.current = false;
     }
   }, []);
 

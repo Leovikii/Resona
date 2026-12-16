@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   buildPlaylistTree,
-  playlistDurationSummary,
+  playlistDurationIndex,
   playlistFolderPaths,
   playlistRootPaths,
   playlistTrackFolderPaths,
@@ -53,7 +53,7 @@ test("track and folder durations preserve CUE logical intervals", () => {
 
   assert.equal(playlistTrackDuration(cueTrack, physical), 240_000);
   assert.equal(playlistTrackDuration(finalCueTrack, physical), 180_000);
-  assert.deepEqual(playlistDurationSummary([cueTrack, finalCueTrack], summaries), {
+  assert.deepEqual(playlistDurationIndex([cueTrack, finalCueTrack], summaries)(), {
     complete: true,
     durationMs: 420_000,
   });
@@ -61,9 +61,12 @@ test("track and folder durations preserve CUE logical intervals", () => {
 
 test("aggregate durations explicitly retain unknown items", () => {
   const items = [item(1, "C:\\Music\\known.flac"), item(2, "C:\\Music\\unknown.flac")];
-  assert.deepEqual(playlistDurationSummary(items, new Map([
+  const duration = playlistDurationIndex(items, new Map([
     [items[0].path, { title: null, trackNumber: null, durationMs: 60_000 }],
-  ])), { complete: false, durationMs: 60_000 });
+  ]));
+  assert.deepEqual(duration(), { complete: false, durationMs: 60_000 });
+  assert.deepEqual(duration(0, 1), { complete: true, durationMs: 60_000 });
+  assert.deepEqual(duration(1, 2), { complete: false, durationMs: 0 });
 });
 
 test("manual ordering keeps non-contiguous folder segments in sequence", () => {

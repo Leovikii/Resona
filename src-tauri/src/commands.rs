@@ -703,6 +703,8 @@ pub async fn get_playback_state(
 #[tauri::command]
 pub async fn get_now_playing_state(
     known_lyrics_revision: Option<u64>,
+    known_queue_revision: Option<u64>,
+    compact_queue: Option<bool>,
     engine: State<'_, ManagedPlaybackEngine>,
     lyrics: State<'_, ManagedLyricsService>,
     media_import: State<'_, ManagedMediaImportService>,
@@ -711,8 +713,9 @@ pub async fn get_now_playing_state(
     let lyrics = Arc::clone(lyrics.inner());
     let media_import = Arc::clone(media_import.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        let playback = engine.snapshot().map_err(|error| error.failure())?;
+        let mut playback = engine.snapshot().map_err(|error| error.failure())?;
         let lyrics = lyrics.snapshot(&playback, known_lyrics_revision);
+        playback.limit_poll_queue(known_queue_revision, compact_queue.unwrap_or(false));
         let active_playlist = media_import.active_playlist()?;
         Ok(NowPlayingSnapshot {
             playback,

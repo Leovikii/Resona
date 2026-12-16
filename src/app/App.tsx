@@ -257,6 +257,11 @@ export default function App() {
     if (mainWindow.error) publishNotice(mainWindow.error.message);
   }, [mainWindow.error, publishNotice]);
 
+  const currentPosition = useMemo(() => playback.snapshot.queue.findIndex(
+    (item) => item.id === playback.snapshot.currentItemId,
+  ), [playback.snapshot.queue, playback.snapshot.currentItemId]);
+  const visibleActive = playback.snapshot.status === "playing" || playback.snapshot.status === "paused"
+    ? playback.activePlaylist : null;
   const hasCurrentTrack = playback.snapshot.currentItemId !== null
     && playback.selectedPath !== null;
   const currentTitle = useMemo(
@@ -270,7 +275,8 @@ export default function App() {
     (positionMs: number) => playback.run("seek_playback", { positionMs }),
     [playback.run],
   );
-  const seek = useSeekTransaction(playback.snapshot.positionMs, runSeek);
+  const seek = useSeekTransaction(playback.snapshot.positionMs, runSeek,
+    playback.snapshot.status === "playing" || playback.snapshot.status === "paused" ? playback.snapshot.currentItemId : null);
   const shortcuts = usePlaybackShortcuts({
     blocked: playback.dialogOpen || seek.dragging || createPlaylistOpen || playlistDialogOpen || updateDialogOpen || Boolean(fileInfoPath) || applicationLifetime.closePromptOpen || applicationLifetime.exitConfirmationOpen,
     run: (action, steps) => playback.run("control_playback", { action, steps }),
@@ -459,7 +465,7 @@ export default function App() {
   const locateCurrentTrack = useCallback(() => {
     const active = playback.activePlaylist;
     const path = playback.selectedPath;
-    if (!active || !path) return;
+    if (!active || !path || currentPosition < 0) return;
     const treeKey = active.kind === "default" ? "default" : `playlist-${active.playlistId}`;
     setPlayerExpanded(false);
     if (active.kind === "user" && active.playlistId !== null) {
@@ -470,11 +476,12 @@ export default function App() {
     playlistLocateRequestIdRef.current += 1;
     setPlaylistLocateRequest({
       id: playlistLocateRequestIdRef.current,
+      position: currentPosition,
       path,
       cue: playback.currentItem?.cue ?? null,
       treeKey,
     });
-  }, [playback.activePlaylist, playback.currentItem?.cue, playback.selectedPath, selectUserPlaylist]);
+  }, [currentPosition, playback.activePlaylist, playback.currentItem?.cue, playback.selectedPath, selectUserPlaylist]);
 
   const closePlayer = useCallback(() => setPlayerExpanded(false), []);
   const togglePlayer = useCallback(() => setPlayerExpanded((value) => !value), []);
@@ -556,7 +563,7 @@ export default function App() {
     : null;
   const sidebar = (
     <MemoSidebar
-      activePlaylist={playback.activePlaylist}
+      activePlaylist={visibleActive}
       dropTarget={dropTarget}
       externalDragActive={externalDragActive}
       moveDisabled={library.loading}
@@ -572,12 +579,12 @@ export default function App() {
     />
   );
   return (
-    <main className="app-shell" data-layout={mainWindow.snapshot.layoutMode}>
+    <main className="app-shell" data-playback={playback.snapshot.status} data-layout={mainWindow.snapshot.layoutMode}>
       <WindowTitleBar compact={compact} selection={selection.kind} onNavigate={(kind) => selectNavigation({ kind })} />
       {compact ? (
         <>
           <CompactTopNavigation
-            activePlaylist={playback.activePlaylist}
+            activePlaylist={visibleActive}
             defaultDropActive={dropTarget?.kind === "default"}
             dropPlaylistId={dropTarget?.kind === "playlist" ? dropTarget.playlistId : null}
             dropPlaylistPosition={dropTarget?.kind === "playlist-gap" ? dropTarget.position : null}
@@ -629,8 +636,7 @@ export default function App() {
             {selection.kind === "default" && (
               <MemoDefaultPlaylistView
                 busy={playback.busy || fileImport.busy}
-                currentCue={playback.currentItem?.cue ?? null}
-                currentPath={playback.selectedPath}
+                currentPosition={visibleActive?.kind === "default" ? currentPosition : -1}
                 dropTarget={dropTarget}
                 folderState={playlistFolderStates.get("default")}
                 items={playback.defaultPlaylist.items}
@@ -650,8 +656,7 @@ export default function App() {
             {selection.kind === "user" && (
               <MemoUserPlaylistView
                 busy={playback.busy || library.loading || library.mutating || fileImport.busy}
-                currentCue={playback.currentItem?.cue ?? null}
-                currentPath={playback.selectedPath}
+                currentPosition={visibleActive?.kind === "user" && visibleActive.playlistId === selectedUserId ? currentPosition : -1}
                 dropTarget={dropTarget}
                 externalDragActive={externalDragActive}
                 folderState={selectedPlaylistTreeKey ? playlistFolderStates.get(selectedPlaylistTreeKey) : undefined}
@@ -705,7 +710,7 @@ export default function App() {
         details={trackDetails.details}
         hasCurrentTrack={hasCurrentTrack}
         expanded={playerExpanded}
-        canLocateCurrentTrack={Boolean(playback.activePlaylist && playback.selectedPath)}
+        canLocateCurrentTrack={Boolean(visibleActive && hasCurrentTrack)}
         onLocateCurrentTrack={locateCurrentTrack}
         onToggleExpanded={togglePlayer}
         onRun={playback.run}
@@ -1191,8 +1196,7 @@ function PlaylistGap({ active, position }: { active: boolean; position: number }
 
 function DefaultPlaylistView({
   busy,
-  currentCue,
-  currentPath,
+  currentPosition,
   dropTarget,
   folderState,
   items,
@@ -1209,8 +1213,7 @@ function DefaultPlaylistView({
   sourceDirectory,
 }: {
   busy: boolean;
-  currentCue: import("../shared/model/library").CueTrackSource | null;
-  currentPath: string | null;
+  currentPosition: number;
   dropTarget: DropTarget | null;
   folderState: PlaylistFolderState | undefined;
   items: DefaultPlaylistItem[];
@@ -1271,8 +1274,7 @@ function DefaultPlaylistView({
         >
           <PlaylistTrackList
             busy={busy}
-            currentCue={currentCue}
-            currentPath={currentPath}
+            currentPosition={currentPosition}
             externalInsertionPosition={dropTarget?.kind === "default-track-gap" ? dropTarget.position : null}
             folderState={folderState}
             items={items}
@@ -1298,8 +1300,7 @@ function DefaultPlaylistView({
 
 function UserPlaylistView({
   busy,
-  currentCue,
-  currentPath,
+  currentPosition,
   dropTarget,
   externalDragActive,
   folderState,
@@ -1319,8 +1320,7 @@ function UserPlaylistView({
   playlist,
 }: {
   busy: boolean;
-  currentCue: import("../shared/model/library").CueTrackSource | null;
-  currentPath: string | null;
+  currentPosition: number;
   dropTarget: DropTarget | null;
   externalDragActive: boolean;
   folderState: PlaylistFolderState | undefined;
@@ -1417,8 +1417,7 @@ function UserPlaylistView({
           <div>
             <PlaylistTrackList
               busy={busy}
-              currentCue={currentCue}
-              currentPath={currentPath}
+              currentPosition={currentPosition}
               externalInsertionPosition={externalDragActive && dropTarget?.kind === "track-gap" && dropTarget.playlistId === playlist.id
                 ? dropTarget.position
                 : null}
@@ -1747,7 +1746,7 @@ function PlaybackCoreControls({ busy, canControl, currentId, onRun, snapshot }: 
         </ActionIcon>
       </Hint>
       <Hint label={t("playback.next")}>
-        <ActionIcon aria-label={t("playback.next")} className="player-control-action" color="gray" disabled={!canControl || busy} onClick={() => void onRun("next_playback")} size="xl" variant="transparent">
+        <ActionIcon aria-label={t("playback.next")} className="player-control-action" color="gray" disabled={!canControl || busy || snapshot.canGoNext === false} onClick={() => void onRun("next_playback")} size="xl" variant="transparent">
           <SkipForward fill="currentColor" size={18} />
         </ActionIcon>
       </Hint>

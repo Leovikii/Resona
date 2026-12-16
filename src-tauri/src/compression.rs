@@ -14,6 +14,7 @@ use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use serde::{Deserialize, Serialize};
 
 use crate::filesystem::is_link_like;
+use crate::platform::compression_source::{open_for_encoding, SourceVersion};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -336,6 +337,10 @@ impl CompressionService {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let paths = paths
+            .into_iter()
+            .map(normalize_scan_path)
+            .collect::<Vec<_>>();
         let mut task = self.prepare_input_change()?;
         {
             let mut workspace = self
@@ -343,7 +348,6 @@ impl CompressionService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for path in paths {
-                let path = normalize_scan_path(path);
                 workspace
                     .exclusions
                     .retain(|excluded| !paths_overlap(excluded, &path));
@@ -369,13 +373,17 @@ impl CompressionService {
                 "no files or folders were selected",
             ));
         }
+        let paths = paths
+            .into_iter()
+            .map(normalize_scan_path)
+            .collect::<Vec<_>>();
         let mut task = self.prepare_input_change()?;
         {
             let mut workspace = self
                 .scan_workspace
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for path in paths.into_iter().map(normalize_scan_path) {
+            for path in paths {
                 let root_count = workspace.roots.len();
                 workspace.roots.retain(|root| root != &path);
                 if workspace.roots.len() == root_count
@@ -614,6 +622,17 @@ impl CompressionService {
         self.ensure_scan_idle()?;
         drop(state);
         let paths = validated_batch_paths(paths)?;
+        let versions = delete_source
+            .then(|| {
+                paths
+                    .iter()
+                    .map(|p| SourceVersion::capture(p))
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .transpose()
+            .map_err(|error| {
+                CompressionFailure::new("compression_input_unavailable", error.to_string())
+            })?;
         let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
         let items = paths
             .iter()
@@ -645,7 +664,17 @@ impl CompressionService {
         let service = Arc::clone(self);
         if let Err(error) = thread::Builder::new()
             .name("resona-compression".to_owned())
-            .spawn(move || service.run_batch(task_id, paths, preset, delete_source))
+            .spawn(move || {
+                service.run_batch_with(
+                    task_id,
+                    paths,
+                    preset,
+                    versions,
+                    |task_id, index, source, preset, expected| {
+                        service.convert_one(task_id, index, source, preset, expected)
+                    },
+                )
+            })
         {
             let mut state = self
                 .snapshot
@@ -665,31 +694,16 @@ impl CompressionService {
         Ok(initial)
     }
 
-    fn run_batch(
-        &self,
-        task_id: u64,
-        paths: Vec<PathBuf>,
-        preset: CompressionPreset,
-        delete_source: bool,
-    ) {
-        self.run_batch_with(
-            task_id,
-            paths,
-            preset,
-            delete_source,
-            |task_id, index, source, preset| self.convert_one(task_id, index, source, preset),
-        );
-    }
-
     fn run_batch_with<F>(
         &self,
         task_id: u64,
         paths: Vec<PathBuf>,
         preset: CompressionPreset,
-        delete_source: bool,
+        versions: Option<Vec<SourceVersion>>,
         convert: F,
     ) where
-        F: Fn(u64, usize, &Path, CompressionPreset) -> Result<u64, String> + Sync,
+        F: Fn(u64, usize, &Path, CompressionPreset, Option<&SourceVersion>) -> Result<u64, String>
+            + Sync,
     {
         let next = AtomicUsize::new(0);
         let workers = compression_worker_count(paths.len());
@@ -705,12 +719,13 @@ impl CompressionService {
                         continue;
                     }
                     self.update_item(index, "running", None, false, None);
-                    match convert(task_id, index, source, preset) {
+                    let expected = versions.as_ref().map(|v| &v[index]);
+                    match convert(task_id, index, source, preset, expected) {
                         Ok(output_bytes) => {
                             let mut message = None;
                             let mut deleted = false;
-                            if delete_source {
-                                match fs::remove_file(source) {
+                            if let Some(version) = expected {
+                                match version.delete(source) {
                                     Ok(()) => deleted = true,
                                     Err(error) => {
                                         message = Some(format!(
@@ -794,6 +809,7 @@ impl CompressionService {
         index: usize,
         source: &Path,
         preset: CompressionPreset,
+        expected: Option<&SourceVersion>,
     ) -> Result<u64, String> {
         if source
             .extension()
@@ -808,7 +824,22 @@ impl CompressionService {
         if output.exists() {
             return Err("output FLAC already exists".to_owned());
         }
-        let input = inspect_wav(source)?;
+        let guard = open_for_encoding(source).map_err(|e| e.to_string())?;
+        if let Some(version) = expected {
+            version.check(&guard).map_err(|e| e.to_string())?;
+        }
+        #[cfg(unix)]
+        let input_path = {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                guard.as_raw_fd()
+            ))
+        };
+        #[cfg(windows)]
+        let input_path = source.to_owned();
+        let input = inspect_wav(&input_path)?;
         let temp = tempfile::Builder::new()
             .prefix(".resona-")
             .suffix(".tmp.flac")
@@ -819,7 +850,7 @@ impl CompressionService {
         let mut command = crate::platform::compression_tools::background_command(&self.ffmpeg);
         command
             .args(["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"])
-            .arg(source)
+            .arg(&input_path)
             .args([
                 "-map",
                 "0:a:0",
@@ -903,7 +934,11 @@ impl CompressionService {
                 }
             }
         }
+        if let Some(version) = expected {
+            version.check(&guard).map_err(|e| e.to_string())?;
+        }
         let verified = inspect_flac(&temp)?;
+        verify_frames(input.frames, verified.frames)?;
         if verified.sample_rate != input.sample_rate
             || verified.channels != input.channels
             || verified.bits_per_sample != target_bits
@@ -991,6 +1026,7 @@ struct AudioProperties {
     channels: u8,
     bits_per_sample: u8,
     duration_seconds: f32,
+    frames: u64,
 }
 
 fn inspect_wav(path: &Path) -> Result<AudioProperties, String> {
@@ -1002,8 +1038,18 @@ fn inspect_wav(path: &Path) -> Result<AudioProperties, String> {
         sample_rate: spec.sample_rate,
         channels: spec.channels as u8,
         bits_per_sample: spec.bits_per_sample as u8,
+        frames: u64::from(reader.duration()),
         duration_seconds: reader.duration() as f32 / spec.sample_rate as f32,
     })
+}
+
+fn verify_frames(input: u64, output: u64) -> Result<(), String> {
+    if input == 0 || input != output {
+        return Err(format!(
+            "FLAC frame count mismatch: expected {input}, got {output}"
+        ));
+    }
+    Ok(())
 }
 
 fn inspect_flac(path: &Path) -> Result<AudioProperties, String> {
@@ -1012,6 +1058,15 @@ fn inspect_flac(path: &Path) -> Result<AudioProperties, String> {
     if tagged.file_type() != FileType::Flac {
         return Err("output is not a FLAC file".to_owned());
     }
+    // STREAMINFO stores the exact per-channel sample count in its low 36 bits.
+    let mut header = [0u8; 26];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|e| e.to_string())?;
+    if &header[..4] != b"fLaC" || header[4] & 0x7f != 0 || header[5..8] != [0, 0, 34] {
+        return Err("Missing FLAC STREAMINFO".into());
+    }
+    let frames = u64::from_be_bytes(header[18..26].try_into().unwrap()) & ((1 << 36) - 1);
     let properties = tagged.properties();
     Ok(AudioProperties {
         sample_rate: properties
@@ -1023,6 +1078,7 @@ fn inspect_flac(path: &Path) -> Result<AudioProperties, String> {
         bits_per_sample: properties
             .bit_depth()
             .ok_or("FLAC bit depth is unavailable")?,
+        frames,
         duration_seconds: properties.duration().as_secs_f32(),
     })
 }
@@ -1102,6 +1158,24 @@ fn scan_workspace(
     let mut seen = HashSet::new();
     let mut scanned_entries = 0usize;
     for root in &workspace.roots {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanInterrupted);
+        }
+        match has_link_component(root) {
+            Ok(true) => {
+                warnings.push(CompressionScanWarning {
+                    path: root.to_string_lossy().into_owned(),
+                    code: "linked_path_skipped".into(),
+                    message: "linked or reparse-point paths are not followed".into(),
+                });
+                continue;
+            }
+            Err(error) => {
+                warnings.push(scan_warning(root, "path_unavailable", error));
+                continue;
+            }
+            Ok(false) => {}
+        }
         discover_scan_candidates(
             root,
             root,
@@ -1200,7 +1274,7 @@ fn discover_scan_candidates(
         }
         if metadata.is_file() {
             if has_wav_extension(path) {
-                let normalized = normalize_scan_path(path.to_path_buf());
+                let normalized = path.to_path_buf();
                 if seen.insert(normalized.clone()) {
                     candidates.push(ScanCandidate {
                         path: normalized,
@@ -1420,22 +1494,40 @@ fn file_scan_node(
     }
 }
 
+fn has_link_component(path: &Path) -> std::io::Result<bool> {
+    let mut prefix = PathBuf::new();
+    for part in path.components() {
+        prefix.push(part);
+        if matches!(part, std::path::Component::Normal(_))
+            && is_link_like(&fs::symlink_metadata(&prefix)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn normalize_scan_path(path: PathBuf) -> PathBuf {
-    if fs::symlink_metadata(&path).is_ok_and(|metadata| is_link_like(&metadata)) {
-        path
-    } else {
+    if matches!(has_link_component(&path), Ok(false)) {
         fs::canonicalize(&path).unwrap_or(path)
+    } else {
+        path
     }
 }
 
 fn normalize_scan_roots(roots: &mut Vec<PathBuf>) {
-    roots.sort_by_key(|path| path_sort_key(path));
-    roots.dedup_by(|left, right| paths_equal(left, right));
-    let snapshot = roots.clone();
+    // An existing path that is a strict ancestor of another input is a directory.
+    roots.sort_by_cached_key(|path| path_sort_key(path));
+    roots.dedup_by(|a, b| paths_equal(a, b));
+    let keys = roots
+        .iter()
+        .map(|p| path_sort_key(p))
+        .collect::<HashSet<_>>();
     roots.retain(|candidate| {
-        !snapshot.iter().any(|other| {
-            !paths_equal(candidate, other) && other.is_dir() && candidate.starts_with(other)
-        })
+        !candidate
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| keys.contains(&path_sort_key(ancestor)))
     });
 }
 
@@ -1807,7 +1899,7 @@ mod tests {
         fs::write(&residual, b"not owned by this conversion").unwrap();
         let service = CompressionService::with_ffmpeg(directory.path().join("missing-ffmpeg"));
         assert!(service
-            .convert_one(1, 0, &source, CompressionPreset::Fast)
+            .convert_one(1, 0, &source, CompressionPreset::Fast, None)
             .is_err());
         assert_eq!(
             fs::read(&residual).unwrap(),
@@ -1838,7 +1930,7 @@ mod tests {
         let worker_service = Arc::clone(&service);
         let worker_source = source.clone();
         let worker = thread::spawn(move || {
-            worker_service.convert_one(1, 0, &worker_source, CompressionPreset::Fast)
+            worker_service.convert_one(1, 0, &worker_source, CompressionPreset::Fast, None)
         });
         let marker = executable.with_extension("pid");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -2063,7 +2155,7 @@ mod tests {
                 _ => CompressionPreset::Smallest,
             };
             service
-                .convert_one(100 + index as u64, index, &source, preset)
+                .convert_one(100 + index as u64, index, &source, preset, None)
                 .expect("convert fixture");
             let output = source.with_extension("flac");
             let probe = inspect_flac(&output).expect("inspect converted FLAC");
@@ -2072,6 +2164,57 @@ mod tests {
             assert_eq!(probe.bits_per_sample, *expected_bits);
         }
         fs::remove_dir_all(directory).expect("remove compression test directory");
+    }
+
+    #[test]
+    fn changed_source_is_retained_after_conversion() {
+        for replace in [true, false] {
+            let service = CompressionService::default();
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source.wav");
+            fs::write(&source, b"original").unwrap();
+            prime_batch_snapshot(&service, 7, &source);
+            service.run_batch_with(
+                7,
+                vec![source.clone()],
+                CompressionPreset::Fast,
+                Some(vec![SourceVersion::capture(&source).unwrap()]),
+                |_, _, input, _, _| {
+                    fs::write(input.with_extension("flac"), b"output").unwrap();
+                    if replace {
+                        fs::rename(input, input.with_extension("bak")).unwrap();
+                    }
+                    fs::write(input, b"replacement").unwrap();
+                    Ok(6)
+                },
+            );
+            assert_eq!(fs::read(&source).unwrap(), b"replacement");
+            let snapshot = service.snapshot();
+            assert_eq!(snapshot.status, "completed_with_errors");
+            assert!(!snapshot.items[0].source_deleted);
+        }
+    }
+
+    #[test]
+    fn exact_frames_required_before_commit() {
+        let output = inspect_flac(&fixture_directory().join("flac_44100_16_stereo.flac")).unwrap();
+        assert!(verify_frames(output.frames, output.frames).is_ok());
+        assert!(verify_frames(output.frames + 1, output.frames).is_err());
+        assert!(verify_frames(0, 0).is_err());
+    }
+
+    #[test]
+    fn root_selection_scales_with_depth() {
+        for n in [100, 1000, 5000] {
+            let mut paths = (0..n)
+                .map(|i| PathBuf::from(format!("audio/{i}.wav")))
+                .collect::<Vec<_>>();
+            normalize_scan_roots(&mut paths);
+            assert_eq!(paths.len(), n);
+            paths.push("audio".into());
+            normalize_scan_roots(&mut paths);
+            assert_eq!(paths, vec![PathBuf::from("audio")]);
+        }
     }
 
     #[test]
@@ -2086,8 +2229,8 @@ mod tests {
             7,
             vec![source.clone()],
             CompressionPreset::Balanced,
-            true,
-            |_, _, input, _| {
+            Some(vec![SourceVersion::capture(&source).unwrap()]),
+            |_, _, input, _, _| {
                 let output = input.with_extension("flac");
                 fs::write(&output, b"committed FLAC").map_err(|error| error.to_string())?;
                 Ok(fs::metadata(output)
@@ -2112,8 +2255,8 @@ mod tests {
             8,
             sources.to_vec(),
             CompressionPreset::Fast,
-            false,
-            |_, index, _, _| {
+            None,
+            |_, index, _, _, _| {
                 if index == 0 {
                     Ok(240)
                 } else {
@@ -2153,13 +2296,19 @@ mod tests {
         prime_batch_snapshots(&service, 10, &sources);
         let active = AtomicUsize::new(0);
         let maximum = AtomicUsize::new(0);
-        service.run_batch_with(10, sources, CompressionPreset::Fast, false, |_, _, _, _| {
-            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-            maximum.fetch_max(now, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(30));
-            active.fetch_sub(1, Ordering::SeqCst);
-            Ok(1)
-        });
+        service.run_batch_with(
+            10,
+            sources,
+            CompressionPreset::Fast,
+            None,
+            |_, _, _, _, _| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                maximum.fetch_max(now, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(30));
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(1)
+            },
+        );
         assert!(maximum.load(Ordering::SeqCst) > 1);
         assert!(maximum.load(Ordering::SeqCst) <= workers);
         assert_eq!(service.snapshot().completed, 8);
@@ -2212,7 +2361,13 @@ mod tests {
             }],
         };
         service.cancel.store(true, Ordering::Release);
-        service.run_batch(7, vec![source], CompressionPreset::Balanced, true);
+        service.run_batch_with(
+            7,
+            vec![source],
+            CompressionPreset::Balanced,
+            None,
+            |_, _, _, _, _| panic!("cancelled job started"),
+        );
         let snapshot = service.snapshot();
         assert_eq!(snapshot.status, "cancelled");
         assert_eq!(snapshot.items[0].status, "cancelled");
@@ -2363,7 +2518,7 @@ mod tests {
         }
         assert!(validated_batch_paths(vec![linked.join("linked.wav")]).is_err());
         service
-            .add_scan_inputs(vec![linked])
+            .add_scan_inputs(vec![linked.join("linked.wav")])
             .expect("scan linked directory");
         let snapshot = wait_for_scan(&service);
         assert_eq!(snapshot.ready_files, 0);

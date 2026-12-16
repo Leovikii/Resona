@@ -1,30 +1,30 @@
 [package]
 name = "resona"
-version = "0.3.1"
+version = "0.3.2"
 description = "A local desktop audio player"
 authors = ["Viki"]
 edition = "2021"
 license = "GPL-3.0-only"
-rust-version = "1.89"
+rust-version = "1.92"
 
 [lib]
 name = "resona_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "~2.7", features = [] }
 cc = "1"
 pkg-config = "0.3"
 
 [dependencies]
-rodio = { version = "0.22.2", default-features = false, features = ["flac", "mp3", "playback", "wav"] }
-rusqlite = { version = "0.40.1", default-features = false, features = ["bundled"] }
-lofty = "0.24.0"
+rodio = { version = "0.23.0", default-features = false, features = ["flac", "mp3", "playback", "wav"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+lofty = "0.26.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 hound = "3.5.1"
 base64 = "0.22.1"
 # Already used by Tauri updater; verifies the build identity as well as the installer.
-minisign-verify = "=0.2.5"
+minisign-verify = "=0.3.2"
 fastrand = "2.3.0"
 futures-util = "0.3"
 lrc = "0.2.0"
@@ -32,22 +32,22 @@ rcue = "0.1.3"
 subtp = "0.2.0"
 encoding_rs = "0.8.35"
 log = "0.4"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 semver = "1"
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-dialog = { version = "2", default-features = false }
-tauri-plugin-opener = "=2.5.4"
-tauri-plugin-single-instance = "2"
-tauri-plugin-log = "=2.9.0"
-tauri-plugin-updater = "=2.10.1"
+tauri = { version = "=2.12.7", features = ["tray-icon"] }
+tauri-plugin-dialog = { version = "=2.8.4", default-features = false }
+tauri-plugin-opener = "=2.7.3"
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-log = "=2.10.2"
+tauri-plugin-updater = "=2.14.1"
 thiserror = "2"
 sha2 = "0.11.0"
 tempfile = "=3.27.0"
 ureq = { version = "3.3.0", features = ["win-system-proxy"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-zip = { version = "8.2.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 souvlaki = { version = "0.8.3", default-features = false }
 windows = { version = "0.44", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-version = "0.1.7"
@@ -56,7 +56,7 @@ windows-version = "0.1.7"
 # Use the portal library already locked by rfd, preserving remote URIs and errors.
 ashpd = { version = "=0.11.1", default-features = false, features = ["tokio", "raw_handle", "wayland"] }
 raw-window-handle = "0.6"
-tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
+tauri-plugin-dialog = { version = "=2.8.4", default-features = false, features = ["xdg-portal"] }
 gtk = "0.18"
 gtk-layer-shell = { version = "=0.8.2", features = ["v0_6"] }
 mpris-server = "=0.9.0"

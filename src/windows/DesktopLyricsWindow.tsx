@@ -251,7 +251,7 @@ export default function DesktopLyricsWindow() {
           </DesktopLyricsButton>
           <DesktopLyricsButton
             ariaLabel={t("playback.next")}
-            disabled={!canSkip || desktopLyrics.busy}
+            disabled={!canSkip || desktopLyrics.busy || playback.canGoNext === false}
             onClick={() => void runPlayback("next_playback")}
           >
             <SkipForward size={15} />

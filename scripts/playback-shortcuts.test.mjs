@@ -65,6 +65,7 @@ test("arrows capture playback across controls while editors, dialogs and native 
     blur() { this.blurred = true; }
     closest(selector) { return this.matches(selector) ? this : null; }
     matches(selector) {
+      if (selector === '[role="treeitem"]') return this.kind === "treeitem";
       if (selector === textInputSelector) return this.kind === "editor";
       return selector === interactiveSelector && this.kind !== "page";
     }
@@ -107,6 +108,7 @@ test("arrows capture playback across controls while editors, dialogs and native 
     await tick();
     if (target !== "page") assert.equal(press(target, " "), false);
   }
+  assert.equal(press("treeitem", "ArrowRight"), false);
   assert.equal(press("editor", "ArrowLeft"), false);
   assert.equal(press("editor", " "), false);
   modal = true;

@@ -418,7 +418,7 @@ impl ApplicationUpdateService {
             *active = Some(abort_handle);
         }
 
-        // Updater 2.10.1 does not carry the check timeout into Update::download.
+        // The installer download needs a longer deadline than the manifest check.
         update.timeout = Some(Duration::from_secs(600));
         let mut downloaded_bytes = 0_u64;
         let progress_app = app.clone();
@@ -438,7 +438,7 @@ impl ApplicationUpdateService {
                 }
             },
             move || {
-                if let Err(error) = finish_service.phase("verifying") {
+                if let Err(error) = finish_service.finish_download() {
                     log::warn!("{}", error.message);
                 }
             },
@@ -453,6 +453,7 @@ impl ApplicationUpdateService {
             });
         self.lock_install_cancel()?.take();
         let bytes = bytes?.map_err(updater_failure)?;
+        self.finish_download()?;
         #[cfg(target_os = "linux")]
         {
             self.phase("preparing")?;
@@ -489,8 +490,21 @@ impl ApplicationUpdateService {
         }
     }
 
+    fn finish_download(&self) -> Result<(), ApplicationUpdateFailure> {
+        let mut stage = self.stage.lock().map_err(updater_failure)?;
+        if self.cancel_requested.load(Ordering::Acquire) {
+            return Err(ApplicationUpdateFailure::new(
+                "update_cancelled",
+                "Download cancelled",
+            ));
+        }
+        stage.phase = "verifying".into();
+        Ok(())
+    }
+
     pub fn cancel_install(&self) -> Result<(), ApplicationUpdateFailure> {
-        if self.stage.lock().map_err(updater_failure)?.phase != "downloading" {
+        let stage = self.stage.lock().map_err(updater_failure)?;
+        if stage.phase != "downloading" {
             return Err(ApplicationUpdateFailure::new(
                 "update_cannot_cancel",
                 "This installation stage cannot be cancelled",
@@ -755,6 +769,27 @@ fn updater_failure(error: impl std::fmt::Display) -> ApplicationUpdateFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_and_verification_are_mutually_exclusive() {
+        for cancel_first in [false, true] {
+            let service = ApplicationUpdateService::load(Path::new("/nonexistent-resona-test"));
+            service.phase("downloading").unwrap();
+            if cancel_first {
+                service.cancel_install().unwrap();
+                assert_eq!(
+                    service.finish_download().unwrap_err().code,
+                    "update_cancelled"
+                );
+            } else {
+                service.finish_download().unwrap();
+                assert_eq!(
+                    service.cancel_install().unwrap_err().code,
+                    "update_cannot_cancel"
+                );
+            }
+        }
+    }
 
     #[test]
     fn update_operations_exclude_preference_changes_and_release_the_guard() {

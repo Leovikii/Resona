@@ -145,6 +145,7 @@ export function usePlaybackController(imports: FileImportActivity) {
     try {
       const next = await invokeTauri<NowPlayingSnapshot>("get_now_playing_state", {
         knownLyricsRevision: lyricsRevisionRef.current,
+        knownQueueRevision: snapshotRef.current.queueRevision,
       });
       if (request !== refreshRequestRef.current) return;
       acceptPlaybackSnapshot(next.playback);
@@ -169,8 +170,14 @@ export function usePlaybackController(imports: FileImportActivity) {
 
   useEffect(() => {
     if (!isTauriRuntime() || !documentVisible) return;
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 750);
+    let polling = false;
+    const poll = async () => {
+      if (polling) return;
+      polling = true;
+      try { await refresh(); } finally { polling = false; }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 750);
     return () => { refreshRequestRef.current += 1; window.clearInterval(timer); };
   }, [documentVisible, refresh]);
 
@@ -198,13 +205,16 @@ export function usePlaybackController(imports: FileImportActivity) {
     command: PlaybackCommand,
     args?: Record<string, unknown>,
   ) => {
+    const seekItem = command === "seek_playback" ? snapshotRef.current.currentItemId : undefined;
     try {
       const next = preview
         ? applyPreviewCommand(snapshotRef.current, command, args)
         : await invokeTauri<PlaybackSnapshot>(command, args);
+      if (seekItem !== undefined && snapshotRef.current.currentItemId !== seekItem) return null;
       acceptPlaybackSnapshot(next);
       return next;
     } catch (error) {
+      if (seekItem !== undefined && snapshotRef.current.currentItemId !== seekItem) return null;
       const failure = toPlaybackFailure(error);
       setSnapshot((current) => ({ ...current, error: failure }));
       return null;

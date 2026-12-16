@@ -443,7 +443,8 @@ mod tests {
                 status: crate::playback::QueueItemStatus::Playing,
                 error: None,
                 cue: None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
 

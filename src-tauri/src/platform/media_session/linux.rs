@@ -406,7 +406,7 @@ async fn sync(
         ))
         .await?;
     player.set_can_seek(snapshot.seekable).await?;
-    player.set_can_go_next(snapshot.queue.len() > 1).await?;
+    player.set_can_go_next(snapshot.can_go_next).await?;
     player
         .set_can_go_previous(!snapshot.queue.is_empty())
         .await?;

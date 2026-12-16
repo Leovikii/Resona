@@ -186,6 +186,13 @@ function drawImage(canvas, image, left, top, width, height) {
   };
   const cropWidth = crop.right - crop.left + 1;
   const cropHeight = crop.bottom - crop.top + 1;
+  const scale = Math.min(width / cropWidth, height / cropHeight);
+  const fittedWidth = Math.round(cropWidth * scale);
+  const fittedHeight = Math.round(cropHeight * scale);
+  left += Math.floor((width - fittedWidth) / 2);
+  top += Math.floor((height - fittedHeight) / 2);
+  width = fittedWidth;
+  height = fittedHeight;
   for (let y = 0; y < height; y += 1) {
     const sourceY = crop.top + Math.min(
       cropHeight - 1,

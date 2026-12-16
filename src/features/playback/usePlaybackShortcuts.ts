@@ -38,7 +38,7 @@ export function usePlaybackShortcuts(options: {
     const arrowDown = (event: KeyboardEvent) => {
       const action = playbackControlForKey(event);
       if (!action || action === "toggle" || blocked()) return;
-      if (event.composedPath().some((node) => node instanceof Element && node.matches(textInputSelector))) return;
+      if (event.composedPath().some((node) => node instanceof Element && (node.matches(textInputSelector) || node.matches('[role="treeitem"]')))) return;
       event.preventDefault();
       event.stopPropagation();
       const focused = document.activeElement;

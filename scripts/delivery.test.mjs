@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { affectsDelivery, buildIdentity, shouldCreateRelease } from "./release-channel.mjs";
 import { archRecipe, archVersion } from "./package-arch.mjs";
-import { collectArtifacts, publishDraft, updateManifest, verifyDraftAssets } from "./publish-release.mjs";
+import { collectArtifacts, publishDraft, releaseBody, updateManifest, verifyDraftAssets } from "./publish-release.mjs";
 const version = "0.3.0-alpha.1";
 const identity = buildIdentity(version, "42", "1", "a".repeat(40));
 
@@ -118,6 +118,27 @@ test("publishing requires both identities and an exact Arch package", () => {
   } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 
+test("release links and checksums follow signed packages without changing updater notes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "resona-body-"));
+  try {
+    for (const v of ["0.3.2", "0.3.2-rc.1"]) {
+      const id = buildIdentity(v, 42, 1, identity.sha);
+      const exe = `Resona_${v}_windows_x86_64-setup.exe`;
+      const pkg = `resona-${archVersion(v)}-1-x86_64.pkg.tar.zst`;
+      writeFileSync(join(dir, exe), "abc");
+      writeFileSync(join(dir, pkg), "hello");
+      const manifest = updateManifest(v, id, exe, "win", pkg, "arch");
+      const body = releaseBody(v, id.tag, dir, manifest.notes);
+      for (const asset of Object.values(manifest.platforms)) assert.ok(body.includes(`](${asset.url})`));
+      assert.ok(body.includes("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  " + exe));
+      assert.ok(body.includes("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  " + pkg));
+      assert.ok(body.includes(`/archive/refs/tags/${id.tag}.tar.gz`));
+      for (const path of ["LICENSE", "docs/THIRD_PARTY_LICENSES.md"]) assert.ok(body.includes(`/blob/${id.tag}/${path}`));
+      assert.equal(manifest.notes, "Resona " + v);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("release verification rejects GitHub-renamed, missing, extra or duplicate assets and non-drafts", () => {
   const expected = ["PKGBUILD", "SRCINFO", "SHA256SUMS"];
   const draft = (names, isDraft = true) => ({ isDraft, assets: names.map((name) => ({ name })) });
@@ -147,7 +168,8 @@ test("desktop registration advertises the actual MP3, WAV and FLAC MIME types", 
 
 test("publication uses one version tag and minimal notes, retries drafts and preserves published releases", () => {
   const dir = mkdtempSync(join(tmpdir(), "resona-publish-"));
-  writeFileSync(join(dir, "installer.exe"), "installer");
+  const expected = ["Resona_0.3.0-alpha.1_windows_x86_64-setup.exe", "resona-0.3.0alpha1-1-x86_64.pkg.tar.zst", "latest.json", "latest.json.sig"];
+  for (const name of [...expected, expected[0] + ".sig", expected[1] + ".sig", "SHA256SUMS"]) writeFileSync(join(dir, name), "fixture");
   const notes = "docs/releases/0.3.0-alpha.1.md";
   const run = ({ existing, failUpload = false, missingAsset = false, externallyPublished = false, failEdit = false } = {}) => {
     const calls = [];
@@ -155,7 +177,7 @@ test("publication uses one version tag and minimal notes, retries drafts and pre
       calls.push(args);
       if (args[0] === "api") return JSON.stringify(existing ? [{ tag_name: identity.tag, draft: existing === "draft" }] : []);
       if (args[1] === "upload" && failUpload) throw new Error("upload failed");
-      if (args[1] === "view") return JSON.stringify({ isDraft: !externallyPublished, assets: missingAsset ? [] : [{ name: "installer.exe" }] });
+      if (args[1] === "view") return JSON.stringify({ isDraft: !externallyPublished, assets: missingAsset ? [] : expected.map(name => ({ name })) });
       if (args[1] === "edit" && failEdit) throw new Error("publish response lost");
       return "";
     };
@@ -167,6 +189,7 @@ test("publication uses one version tag and minimal notes, retries drafts and pre
     for (const existing of [undefined, "draft"]) {
       const { calls, error } = run({ existing });
       assert.ifError(error);
+      assert.deepEqual(calls.find(args => args[1] === "upload").slice(3), expected.map(name => join(dir, name)));
       const create = calls.find((args) => args[1] === "create");
       assert.equal(create[2], "v0.3.0-alpha.1");
       assert.equal(create[create.indexOf("--title") + 1], "Resona 0.3.0-alpha.1");
