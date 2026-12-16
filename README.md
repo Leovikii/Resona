@@ -24,20 +24,20 @@
 
 ### Windows x64
 
-Download the `.exe` NSIS installer from [GitHub Releases](https://github.com/Leovikii/Resona/releases). Preview versions are marked **Pre-release**. The installer is not Authenticode-signed, so Windows may show a SmartScreen prompt. Use the official release page and verify `SHA256SUMS`; in-app updates use Tauri signature verification.
+Download the `.exe` NSIS installer from [GitHub Releases](https://github.com/Leovikii/Resona/releases). Preview versions are marked **Pre-release**. The installer is not Authenticode-signed, so Windows may show a SmartScreen prompt. Compare PowerShell’s `Get-FileHash <installer-path> -Algorithm SHA256` output with SHA-256 on the official release page; in-app updates use Tauri signature verification.
 
 ### Arch Linux x86_64 · Wayland
 
-Download the [stable Arch package](https://github.com/Leovikii/Resona/releases/tag/v0.3.0) and its `SHA256SUMS` from the same release. Verify the package hash before installing:
+Download the [latest stable Arch package](https://github.com/Leovikii/Resona/releases/latest). Substitute the downloaded filename below. Compare the hash with the SHA-256 section on the release page before running Pacman.
 
 ```bash
-sha256sum --ignore-missing -c SHA256SUMS
-sudo pacman -U ./resona-0.3.0rc1-1-x86_64.pkg.tar.zst
+sha256sum ./resona-0.3.2-1-x86_64.pkg.tar.zst
+sudo pacman -U ./resona-0.3.2-1-x86_64.pkg.tar.zst
 ```
 
 The package registers MP3/WAV/FLAC opening. Future in-app updates download and verify the package, show the transaction, and request Polkit authorization for Pacman. The application restarts automatically after a successful installation. Remove with `sudo pacman -R resona`; user data and audio remain. Preview and stable releases share the `resona` package name. If an old test package is installed, remove it before installing this package; no automatic package-name migration is provided.
 
-Pacman keeps your system signature policy; `.tauri.sig` is a Tauri signature, not OpenPGP. A graphical Polkit agent is required. Linux uses system FFmpeg for compression. KDE Plasma is the tested desktop; other distributions, X11 and ARM are outside the current scope. See the [Linux guide](docs/GUIDE.md#arch-linux--kde-wayland).
+Pacman keeps your system signature policy. In-app updates separately verify the Tauri signature in the manifest. A graphical Polkit agent is required. Linux uses system FFmpeg for compression. KDE Plasma is the tested desktop; other distributions, X11 and ARM are outside the current scope. See the [Linux guide](docs/GUIDE.md#arch-linux--kde-wayland).
 
 ## Development
 
