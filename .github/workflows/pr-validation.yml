@@ -87,6 +87,9 @@ jobs:
       - name: Build Windows release test binary
         run: npm run build:exe
 
+      - name: Validate NSIS template without signing or modifying the test binary
+        run: npm run tauri -- bundle --bundles nsis --no-sign --no-binary-patching --ci
+
       - name: Prepare native Windows regression executable
         shell: pwsh
         run: ./scripts/test-windows-lyrics.ps1 -PrepareOnly

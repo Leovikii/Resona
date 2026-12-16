@@ -70,6 +70,7 @@ npm ci
 npm test                                                    # 前端测试（scripts/*.test.mjs）
 npm run build                                               # 前端构建 + 类型检查
 npm run build:exe                                           # 独立测试 EXE（勿用裸 cargo build 交付）
+npm run tauri -- bundle --bundles nsis --no-sign --no-binary-patching --ci  # 用测试 EXE 校验安装模板
 npm run licenses                                            # 更新 THIRD_PARTY_LICENSES.md
 npm run lint:workflow                                       # 校验 workflow
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
